@@ -103,6 +103,9 @@ class MessageSender:
         cfg: BehaviorConfig,
         table: StickerTable | None = None,
         logger=None,
+        sleep: Callable[[float], Awaitable[None]] | None = None,
+        mono: Callable[[], float] | None = None,
+        stream_chunk_interval: float = 0.2,
     ) -> None:
         self._client = client
         self._store = store
@@ -110,6 +113,10 @@ class MessageSender:
         self._redactor = redactor
         self._cfg = cfg
         self._now = time.time
+        # 流式发送的节奏与时间源：测试可注入零等待/可控时钟。
+        self._sleep = sleep if sleep is not None else asyncio.sleep
+        self._mono = mono if mono is not None else time.monotonic
+        self._stream_chunk_interval = max(0.0, float(stream_chunk_interval))
         # 表情表：None 表示功能关闭，出站管线跳过归一，正文一个字节不动（设计 §4.1）。
         self._table = table
         self._logger = logger if logger is not None else _LOGGER
@@ -217,6 +224,33 @@ class MessageSender:
             await self._run_settlement(self._release_reservation(channel_id, kind, actor_id))
         self._log(delivery.result, channel_id, kind)
         return delivery.result
+
+    def stream_reply(
+        self,
+        *,
+        channel_id: str,
+        reply_to: int | None,
+        kind: str = "reply",
+        actor_id: str | None = None,
+        thread_root_id: int | None = None,
+        expires_at: float | None = None,
+        generation_is_current: Callable[[], bool] | None = None,
+        emit_limit: int,
+    ):
+        """创建一条流式回复会话（chat-bot.md §7.8）；`emit_limit` 是提前发送上限。"""
+        from .stream_sender import ReplyStream
+
+        return ReplyStream(
+            sender=self,
+            channel_id=channel_id,
+            reply_to=reply_to,
+            kind=kind,
+            actor_id=actor_id,
+            thread_root_id=thread_root_id,
+            expires_at=expires_at,
+            generation_is_current=generation_is_current,
+            emit_limit=emit_limit,
+        )
 
     async def wait_settled(self) -> None:
         """等待在途终结任务结束；有截止时间，超时只记事件并返回。
@@ -332,8 +366,27 @@ class MessageSender:
         消息确实已经发出，`finally` 保证预留一定结清；把 dispatch 的意外异常
         （含被直接 cancel 内层任务时抛出的 `CancelledError`）也挡在转正之前。
         """
+        await self._commit_delivery_id(
+            message.id if message is not None else None,
+            channel_id,
+            reply_to,
+            kind,
+            actor_id,
+            thread_root_id,
+        )
+
+    async def _commit_delivery_id(
+        self,
+        message_id: int | None,
+        channel_id: str,
+        reply_to: int | None,
+        kind: str,
+        actor_id: str | None,
+        thread_root_id: int | None,
+    ) -> None:
+        """按消息 id 落本地发送记录并转正预留（流式 complete 只有 id 时用）。"""
         try:
-            await self._record_sent(message, channel_id, reply_to, thread_root_id)
+            await self._record_sent_id(message_id, channel_id, reply_to, thread_root_id)
         finally:
             await self._quota.note_sent(channel_id, reply_to, kind, actor_id=actor_id)
 
@@ -590,9 +643,21 @@ class MessageSender:
         """
         if message is None:
             return
+        await self._record_sent_id(message.id, channel_id, reply_to, thread_root_id)
+
+    async def _record_sent_id(
+        self,
+        message_id: int | None,
+        channel_id: str,
+        reply_to: int | None,
+        thread_root_id: int | None,
+    ) -> None:
+        """按消息 id 记录已发回复；写库失败是尽力而为的降级。"""
+        if message_id is None:
+            return
         try:
             await self._store.record_sent(
-                message.id, channel_id, reply_to, thread_root_id=thread_root_id
+                message_id, channel_id, reply_to, thread_root_id=thread_root_id
             )
         except Exception as exc:  # record_sent 是尽力而为，不得影响预算记账
             log_event(
@@ -600,7 +665,7 @@ class MessageSender:
                 logging.ERROR,
                 "sender.record_sent_failed",
                 channel_id=channel_id,
-                message_id=message.id,
+                message_id=message_id,
                 error=type(exc).__name__,
             )
 

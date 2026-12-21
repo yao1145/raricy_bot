@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -58,6 +58,7 @@ class _ToolRound:
     tool_calls: tuple[ToolCall, ...]
     raw_message: dict[str, Any]
     finish_reason: str | None = None
+    refusal: bool = False
 
 
 class ToolCapableModelClient(ModelClient, Protocol):
@@ -78,6 +79,8 @@ class ToolCapableModelClient(ModelClient, Protocol):
         model_gate: Any | None = None,
         require_complete: bool = False,
         max_input_tokens: int | None = None,
+        on_text_delta: Callable[[str], Awaitable[None]] | None = None,
+        on_text_reset: Callable[[], Awaitable[None]] | None = None,
     ) -> ToolCompletion: ...
 
 
@@ -169,6 +172,8 @@ class ToolCallingModelClient(OpenAIModelClient):
         model_gate: Any | None = None,
         require_complete: bool = False,
         max_input_tokens: int | None = None,
+        on_text_delta: Callable[[str], Awaitable[None]] | None = None,
+        on_text_reset: Callable[[], Awaitable[None]] | None = None,
     ) -> ToolCompletion:
         """执行至多一次工具的两轮 Chat Completions 工具循环。
 
@@ -179,6 +184,10 @@ class ToolCallingModelClient(OpenAIModelClient):
         `require_complete` / `max_input_tokens` 与 `complete` 同义（§53.9），默认关闭：
         发文显式传 True / 预算值，聊天路径的行为逐字节不变。首轮合法的 `tool_calls`
         可以继续协议；只有**最终**一轮必须正常 `stop`。
+
+        `on_text_delta` / `on_text_reset` 是聊天流式预览的回调：提供时改走流式响应，
+        把正文增量即时交给调用方；首轮若先输出正文后又决定调用工具，会先调用
+        `on_text_reset` 撤回预览再继续工具流程。
         """
         if not tools:
             raise ModelError("tools_unavailable", False)
@@ -199,6 +208,8 @@ class ToolCallingModelClient(OpenAIModelClient):
                 _FINISH_STOP_OR_TOOL_CALLS if require_complete else None
             ),
             max_input_tokens=max_input_tokens,
+            on_text_delta=on_text_delta,
+            on_text_reset=on_text_reset,
         )
         self._check_generation(generation_is_current)
         if not first.tool_calls:
@@ -282,6 +293,8 @@ class ToolCallingModelClient(OpenAIModelClient):
             ),
             max_input_tokens=max_input_tokens,
             stage=STAGE_TOOL_FOLLOWUP,
+            on_text_delta=on_text_delta,
+            on_text_reset=on_text_reset,
         )
         self._check_generation(generation_is_current)
         if not final.text:
@@ -312,13 +325,35 @@ class ToolCallingModelClient(OpenAIModelClient):
         accepted_finish_reasons: frozenset[str] | None = None,
         max_input_tokens: int | None = None,
         stage: str = STAGE_FIRST_ROUND,
+        on_text_delta: Callable[[str], Awaitable[None]] | None = None,
+        on_text_reset: Callable[[], Awaitable[None]] | None = None,
     ) -> "_ToolRound":
         """发起一轮带工具请求并复用现有错误重试映射。
 
         `stage` 区分首轮与工具后续轮：第一轮失败多半是提示词/请求本身的问题，
         后续轮失败则与上一轮的工具结果大小直接相关，两者的处置完全不同。
+
+        带工具的轮次只在调用方提供 `on_text_reset` 时启用流式：先输出正文又改口
+        调用工具时必须有办法撤回预览；没有工具的最终轮可直接流式。
         """
         payload = tuple(self._tool_payload(tool) for tool in tools)
+        streaming = on_text_delta is not None and (not tools or on_text_reset is not None)
+        sink_dirty = False
+
+        async def emit(text: str) -> None:
+            nonlocal sink_dirty
+            sink_dirty = True
+            assert on_text_delta is not None
+            await on_text_delta(text)
+
+        async def reset_sink() -> None:
+            nonlocal sink_dirty
+            if not sink_dirty:
+                return
+            if on_text_reset is not None:
+                await on_text_reset()
+            sink_dirty = False
+
         attempt = 0
         while True:
             # 检查发生在请求序列化完成之后、网络调用之前，且对**每一轮**都生效：
@@ -338,16 +373,24 @@ class ToolCallingModelClient(OpenAIModelClient):
                 if payload:
                     request_kwargs["tools"] = list(payload)
                     request_kwargs["parallel_tool_calls"] = parallel_tool_calls
-                if model_gate is None:
-                    response = await self._client.chat.completions.create(
-                        **request_kwargs,
+                if streaming:
+                    result = await self._stream_tool_completion_once(
+                        request_kwargs,
+                        on_text_delta=emit,
+                        on_text_reset=reset_sink,
+                        model_gate=model_gate,
                     )
                 else:
-                    async with model_gate:
+                    if model_gate is None:
                         response = await self._client.chat.completions.create(
                             **request_kwargs,
                         )
-                result = self._extract_tool_round(response)
+                    else:
+                        async with model_gate:
+                            response = await self._client.chat.completions.create(
+                                **request_kwargs,
+                            )
+                    result = self._extract_tool_round(response)
             except Exception as exc:  # 任何异常都必须映射为 ModelError
                 if detect_tools_unsupported and _is_tools_unsupported(exc):
                     # 只有结构化、可识别的「端点不接受 tools」才归入该稳定 kind：
@@ -365,8 +408,24 @@ class ToolCallingModelClient(OpenAIModelClient):
                     stage=stage,
                     duration_ms=elapsed_ms(started),
                 )
-                if not error.retryable or attempt + 1 >= _MAX_ATTEMPTS:
+                retryable = error.retryable and (
+                    not sink_dirty or on_text_reset is not None
+                )
+                if not retryable or attempt + 1 >= _MAX_ATTEMPTS:
+                    if error.retryable and not retryable:
+                        raise ModelError(
+                            error.kind,
+                            False,
+                            http_status=error.http_status,
+                            stage=error.stage,
+                            duration_ms=error.duration_ms,
+                        ) from exc
                     raise error from exc
+                if sink_dirty:
+                    try:
+                        await reset_sink()
+                    except Exception:
+                        raise error from exc
                 attempt += 1
                 log_event(
                     logger,
@@ -377,7 +436,13 @@ class ToolCallingModelClient(OpenAIModelClient):
                 )
                 continue
             # 与 `complete` 同一条理由：严格完成检查在异常映射之外，稳定且不重试。
-            self._ensure_complete(response, accepted_finish_reasons)
+            if streaming:
+                if accepted_finish_reasons is not None and (
+                    result.finish_reason not in accepted_finish_reasons or result.refusal
+                ):
+                    raise ModelError(_completion_kind(result.finish_reason), False)
+            else:
+                self._ensure_complete(response, accepted_finish_reasons)
             if not result.text and not result.tool_calls:
                 error = ModelError(
                     "empty",
@@ -385,8 +450,11 @@ class ToolCallingModelClient(OpenAIModelClient):
                     stage=stage,
                     duration_ms=elapsed_ms(started),
                 )
-                if attempt + 1 >= _MAX_ATTEMPTS:
+                can_retry = not (sink_dirty and on_text_reset is None)
+                if not can_retry or attempt + 1 >= _MAX_ATTEMPTS:
                     raise error
+                if sink_dirty:
+                    await reset_sink()
                 attempt += 1
                 log_event(
                     logger,
@@ -397,6 +465,115 @@ class ToolCallingModelClient(OpenAIModelClient):
                 )
                 continue
             return result
+
+    async def _stream_tool_completion_once(
+        self,
+        request_kwargs: dict[str, Any],
+        *,
+        on_text_delta: Callable[[str], Awaitable[None]],
+        on_text_reset: Callable[[], Awaitable[None]] | None,
+        model_gate: Any | None,
+    ) -> "_ToolRound":
+        """执行一次流式工具轮请求：累积正文与 tool_calls 增量，正文即时转发。"""
+        content_parts: list[str] = []
+        call_parts: dict[int, dict[str, str]] = {}
+        finish_reason: str | None = None
+        refusal = False
+        reset_for_tools = False
+        tool_mode = False
+
+        async def consume() -> None:
+            nonlocal finish_reason, refusal, reset_for_tools, tool_mode
+            stream = await self._client.chat.completions.create(
+                **request_kwargs, stream=True
+            )
+            try:
+                async for chunk in stream:
+                    choices = self._field(chunk, "choices") or []
+                    if not choices:
+                        continue
+                    choice = choices[0]
+                    finish = self._field(choice, "finish_reason")
+                    if isinstance(finish, str) and finish:
+                        finish_reason = finish
+                    delta = self._field(choice, "delta")
+                    refused_raw = self._field(delta, "refusal")
+                    if isinstance(refused_raw, str) and refused_raw.strip():
+                        refusal = True
+                    text = self._field(delta, "content")
+                    if isinstance(text, str) and text:
+                        content_parts.append(text)
+                        if not tool_mode:
+                            await on_text_delta(text)
+                    raw_calls = self._field(delta, "tool_calls") or []
+                    if raw_calls:
+                        tool_mode = True
+                        if on_text_reset is not None and not reset_for_tools:
+                            reset_for_tools = True
+                            await on_text_reset()
+                        for item in raw_calls:
+                            index = self._field(item, "index")
+                            if not isinstance(index, int) or isinstance(index, bool):
+                                index = 0
+                            entry = call_parts.setdefault(
+                                index, {"id": "", "name": "", "arguments": ""}
+                            )
+                            call_id = self._field(item, "id")
+                            if isinstance(call_id, str) and call_id:
+                                entry["id"] = self._merge_stream_field(
+                                    entry["id"], call_id
+                                )
+                            function = self._field(item, "function")
+                            name = self._field(function, "name")
+                            if isinstance(name, str) and name:
+                                entry["name"] = self._merge_stream_field(
+                                    entry["name"], name
+                                )
+                            arguments = self._field(function, "arguments")
+                            if isinstance(arguments, str) and arguments:
+                                entry["arguments"] += arguments
+            finally:
+                await self._close_stream(stream)
+
+        if model_gate is None:
+            await consume()
+        else:
+            async with model_gate:
+                await consume()
+
+        text = "".join(content_parts).strip()
+        calls: list[ToolCall] = []
+        serial_calls: list[dict[str, Any]] = []
+        for index in sorted(call_parts):
+            entry = call_parts[index]
+            call_id = entry["id"]
+            if not call_id:
+                continue
+            name = entry["name"]
+            arguments = entry["arguments"]
+            calls.append(ToolCall(call_id, name, arguments))
+            serial_calls.append(
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": arguments},
+                }
+            )
+        assistant: dict[str, Any] = {"role": "assistant", "content": text or None}
+        if serial_calls:
+            assistant["tool_calls"] = serial_calls
+        return _ToolRound(text, tuple(calls), assistant, finish_reason, refusal)
+
+    @staticmethod
+    def _merge_stream_field(current: str, fragment: str) -> str:
+        """合并流式 id/name：兼容增量片段与重复发送完整值两种上游形状。"""
+        if not current:
+            return fragment
+        if fragment == current:
+            return current
+        if fragment.startswith(current):
+            return fragment
+        return current + fragment
 
     @staticmethod
     def _check_generation(predicate: Callable[[], bool]) -> None:

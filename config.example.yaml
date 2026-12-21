@@ -160,6 +160,7 @@ behavior:  # 聊天上下文、输入输出、并发与配额
   quoted_blog_max_chars: 1000  # 引用博客正文的字符上限，超长时只提供标题和说明
   content_ref_max_chars: 2000  # 单条引用展开字符上限，同时约束消息和评论正文的展开总预算
   max_output_chars: 5000  # 出站字符上限，超出时按自然段截断并添加后缀
+  streaming_enabled: false  # 聊天回复是否经站点生成任务接口分块流式展示；关闭或站点不支持时保持一次性发送
   concurrency: 3  # 聊天 worker 数，也是共享模型并发闸门容量
   queue_size: 50  # 待处理请求队列的最大长度
   minute_attempt_limit: 100  # 每分钟滑动窗口的本地发送限额，含在途预留

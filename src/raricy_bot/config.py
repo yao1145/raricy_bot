@@ -246,6 +246,9 @@ class BehaviorConfig:
     # 默认 2000 与站点在聊天/评论里的截断口径一致。
     content_ref_max_chars: int = 2000
     max_output_chars: int = 5000
+    # 聊天回复是否走站点的生成任务接口分块流式展示（§7.8）。关闭或站点不支持时
+    # 保持一次性发送；本地假模型没有流式能力时仍可按最终文本分块展示。
+    streaming_enabled: bool = False
     concurrency: int = 3
     queue_size: int = 50
     minute_attempt_limit: int = 100
@@ -948,6 +951,7 @@ def _behavior(container: Mapping[str, Any]) -> BehaviorConfig:
         container, "content_ref_max_chars", "behavior", 2000
     )
     max_output_chars = _positive_int(container, "max_output_chars", "behavior", 5000)
+    streaming_enabled = _bool_flag(container, "streaming_enabled", "behavior", False)
     concurrency = _positive_int(container, "concurrency", "behavior", 3)
     queue_size = _positive_int(container, "queue_size", "behavior", 50)
     minute_attempt_limit = _positive_int(container, "minute_attempt_limit", "behavior", 100)
@@ -966,6 +970,7 @@ def _behavior(container: Mapping[str, Any]) -> BehaviorConfig:
         quoted_blog_max_chars=quoted_blog_max_chars,
         content_ref_max_chars=content_ref_max_chars,
         max_output_chars=max_output_chars,
+        streaming_enabled=streaming_enabled,
         concurrency=concurrency,
         queue_size=queue_size,
         minute_attempt_limit=minute_attempt_limit,

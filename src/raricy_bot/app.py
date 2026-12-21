@@ -73,7 +73,7 @@ from .comments.quota import CommentQuotaGuard
 from .comments.router import CommentRouter
 from .comments.sender import CommentSender
 from .comments.service import CommentMemoryInputs, CommentService
-from .config import Config
+from .config import WORST_CASE_MEMORY_ID, Config
 from .core.blog import BlogLoad, BlogLoader, blog_marker, blog_readable
 from .core.content_refs import ContentRefResolver, find_refs
 from .core.context import (
@@ -2536,6 +2536,7 @@ class BotApp:
 
     async def _handle_request(self, request: Request) -> None:
         """worker 的实际处理：上下文 → 模型 → 发送；终态按 deadline 标记 done/skipped。"""
+        reply_stream = None
         try:
             # WorkerPool 领取后立刻复查：积压期间过期的输入不再展开上下文或触达模型。
             if self._is_expired(getattr(request, "expires_at", None)):
@@ -2764,10 +2765,24 @@ class BotApp:
             history_context: str | None = None
             # 这一轮真的用上了知识库工具时置真：它同时决定送达后要不要跳过依赖资料的写作路径。
             kb_tools_used = False
+            if self._config.behavior.streaming_enabled:
+                reply_stream = self._sender.stream_reply(
+                    channel_id=request.channel_id,
+                    reply_to=request.message.id,
+                    kind="reply",
+                    thread_root_id=request.thread_root_id,
+                    expires_at=getattr(request, "expires_at", None),
+                    generation_is_current=lambda: self._turn_is_current(request),
+                    emit_limit=self._stream_emit_limit(request),
+                )
             try:
                 if capability is not None:
                     text, history_context = await self._complete_capability(
-                        model, messages, request, capability
+                        model,
+                        messages,
+                        request,
+                        capability,
+                        reply_stream=reply_stream,
                     )
                 elif kb_tool_turn is not None:
                     text, kb_tools_used = await self._complete_kb_tool(
@@ -2777,18 +2792,35 @@ class BotApp:
                         kb_tool_turn,
                         # 回退用的消息与上面这一份只差工具说明。
                         plain_messages=lambda: _render_messages(system_addendum_plain),
+                        reply_stream=reply_stream,
                     )
                 else:
-                    async with self._model_gate:
-                        text = await model.complete(messages)
+                    complete_stream = getattr(model, "complete_stream", None)
+                    if (
+                        reply_stream is not None
+                        and callable(complete_stream)
+                        and self._accepts_stream_kwargs(complete_stream)
+                    ):
+                        async with self._model_gate:
+                            text = await complete_stream(
+                                messages,
+                                on_text_delta=reply_stream.feed,
+                                on_text_reset=reply_stream.reset,
+                            )
+                    else:
+                        async with self._model_gate:
+                            text = await model.complete(messages)
             except ToolGenerationCancelled:
                 # /reset 在工具循环的任一异步边界作废了本轮；不发通知、不写历史。
+                await self._abort_reply_stream(reply_stream)
                 return
             except CapabilityUnavailable as exc:
                 # 本地能力门判否；reason 已在 _complete_capability 的判定点确定。
+                await self._abort_reply_stream(reply_stream)
                 await self._send_capability_unavailable(request, capability, exc.reason)
                 return
             except ModelError as exc:
+                await self._abort_reply_stream(reply_stream)
                 if capability is not None and exc.kind in {
                     "tools_unavailable",
                     "tools_unsupported",
@@ -2810,6 +2842,7 @@ class BotApp:
                 await self._notify_failure(request)
                 return
             except Exception as exc:  # 模型最终失败（含重试后仍失败）
+                await self._abort_reply_stream(reply_stream)
                 log_event(
                     _logger,
                     logging.WARNING,
@@ -2825,6 +2858,7 @@ class BotApp:
             # 可能在它返回之前发生。若已作废，就**不写历史、也不发这条过期回复** ——
             # 否则它会污染刚清空的会话，并在下一轮被再次外送给模型。
             if self._ctx.generation(request.session_key) != request.generation:
+                await self._abort_reply_stream(reply_stream)
                 log_event(
                     _logger,
                     logging.INFO,
@@ -2836,6 +2870,7 @@ class BotApp:
 
             # 模型调用可能跨过 deadline；到期后不再运行自动记忆或发送本地失败提示。
             if self._is_expired(getattr(request, "expires_at", None)):
+                await self._abort_reply_stream(reply_stream)
                 return
 
             # 表情归一必须排在自动提取**之前**（设计 §4.5）：短期历史提交的是模型原文，
@@ -2853,11 +2888,13 @@ class BotApp:
                 # `_auto_capture_answer`，自动记忆写入成功时返回「空 body + 非空披露」，于是发出
                 # 一条只含记忆披露的回复，并向历史提交一条空的 assistant 轮次（设计 §4.5）。
                 # 收口：复查代次后走既有的失败通知；不提取记忆、不发送、不写历史。
+                await self._abort_reply_stream(reply_stream)
                 if self._ctx.generation(request.session_key) == request.generation:
                     await self._notify_failure(request)
                 return
 
             if self._is_expired(getattr(request, "expires_at", None)):
+                await self._abort_reply_stream(reply_stream)
                 return
 
             # 自动提取（§34.4）就在这一格：主模型已经给出回答、这条回答还没有发出。
@@ -2879,19 +2916,40 @@ class BotApp:
                 self._ctx.generation(request.session_key) != request.generation
                 or self._is_expired(getattr(request, "expires_at", None))
             ):
+                await self._abort_reply_stream(reply_stream)
                 return
 
-            outcome = await self._send_message(
-                request.channel_id,
-                send_text,
-                request.message.id,
-                kind="reply",
-                thread_root_id=request.thread_root_id,
-                expires_at=getattr(request, "expires_at", None),
-                generation_is_current=lambda: (
-                    self._ctx.generation(request.session_key) == request.generation
-                ),
-            )
+            if reply_stream is not None:
+                outcome = await reply_stream.finish(send_text)
+                if outcome is None:
+                    # 流式通道在发布前失败并已清理：回退既有的一次性发送。
+                    outcome = await self._send_message(
+                        request.channel_id,
+                        send_text,
+                        request.message.id,
+                        kind="reply",
+                        thread_root_id=request.thread_root_id,
+                        expires_at=getattr(request, "expires_at", None),
+                        generation_is_current=lambda: (
+                            self._ctx.generation(request.session_key) == request.generation
+                        ),
+                    )
+                else:
+                    if outcome.delivered and request.message.id is not None:
+                        self._delivered_message_ids.add(request.message.id)
+                    self._note_forbidden(outcome)
+            else:
+                outcome = await self._send_message(
+                    request.channel_id,
+                    send_text,
+                    request.message.id,
+                    kind="reply",
+                    thread_root_id=request.thread_root_id,
+                    expires_at=getattr(request, "expires_at", None),
+                    generation_is_current=lambda: (
+                        self._ctx.generation(request.session_key) == request.generation
+                    ),
+                )
             if outcome.delivered:
                 # 只有用户真的看见了这一轮，才把它写进历史（D-22）。
                 if self._ctx.generation(request.session_key) == request.generation:
@@ -2920,6 +2978,11 @@ class BotApp:
             if outcome.reason == "quota":
                 await self._notify_quota(request)
         finally:
+            if reply_stream is not None and not reply_stream.settled:
+                try:
+                    await reply_stream.abort()
+                except Exception:
+                    pass
             # §16：成功/失败落 done；未送达且已过 deadline 落 skipped，避免水位卡住。
             await self._mark_handled_for_deadline(
                 request.message.id, getattr(request, "expires_at", None)
@@ -2996,6 +3059,8 @@ class BotApp:
         messages: list[dict[str, Any]],
         request: Request,
         capability: Capability,
+        *,
+        reply_stream: Any | None = None,
     ) -> tuple[str, str | None]:
         """执行一轮显式能力授权；MCP 调用不占用模型并发门。"""
         feature_name = capability.feature
@@ -3042,6 +3107,9 @@ class BotApp:
         accepts_gate = self._accepts_model_gate(complete_with_tools)
         if accepts_gate:
             kwargs["model_gate"] = self._model_gate
+        if reply_stream is not None and self._accepts_stream_kwargs(complete_with_tools):
+            kwargs["on_text_delta"] = reply_stream.feed
+            kwargs["on_text_reset"] = reply_stream.reset
 
         if accepts_gate:
             completion = await complete_with_tools(messages, **kwargs)
@@ -3062,6 +3130,48 @@ class BotApp:
             parameter.kind is inspect.Parameter.VAR_KEYWORD
             for parameter in signature.parameters.values()
         ) or "model_gate" in signature.parameters
+
+    @staticmethod
+    def _accepts_stream_kwargs(callable_obj: Any) -> bool:
+        """客户端是否同时接受流式回调参数 `on_text_delta` 与 `on_text_reset`。"""
+        try:
+            signature = inspect.signature(callable_obj)
+        except (TypeError, ValueError):
+            return False
+        parameters = signature.parameters
+        if any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        ):
+            return True
+        return "on_text_delta" in parameters and "on_text_reset" in parameters
+
+    async def _abort_reply_stream(self, reply_stream: Any | None) -> None:
+        """放弃未完成的流式预览；可重复调用，失败不得影响主流程。"""
+        if reply_stream is None or reply_stream.settled:
+            return
+        try:
+            await reply_stream.abort()
+        except Exception:
+            pass
+
+    def _stream_emit_limit(self, request: Request) -> int:
+        """流式预览最多提前发送的字符数。
+
+        最终消息可能因 ``max_output_chars``（以及自动记忆披露挤占）被截断；
+        截断切点不低于上限的一半，这里把提前发送量压到一半以下，已发送前缀
+        就不可能落在最终切点之后。
+        """
+        max_chars = self._config.behavior.max_output_chars
+        limit = max_chars - len(texts.TRUNCATION_SUFFIX)
+        if self._auto_capture_eligible(request):
+            disclosure = texts.memory_auto_capture_text(
+                memory_id=WORST_CASE_MEMORY_ID,
+                content="x" * self._config.memory.max_entry_chars,
+                created=True,
+            )
+            limit = min(limit, max_chars - len(disclosure) - len(texts.TRUNCATION_SUFFIX))
+        return max(0, limit // 2)
 
     def _turn_is_current(self, request: Request) -> bool:
         """本轮是否仍然有效：会话代次未变，且没有跨过消息的截止时间。
@@ -3142,6 +3252,8 @@ class BotApp:
         request: Request,
         turn: _KbToolTurn,
         plain_messages: Callable[[], list[dict[str, Any]]],
+        *,
+        reply_stream: Any | None = None,
     ) -> tuple[str, bool]:
         """跑一轮模型自主的知识库检索；返回 `(正文, 本轮是否用上了工具)`。
 
@@ -3174,6 +3286,9 @@ class BotApp:
         accepts_gate = self._accepts_model_gate(complete_with_tools)
         if accepts_gate:
             kwargs["model_gate"] = self._model_gate
+        if reply_stream is not None and self._accepts_stream_kwargs(complete_with_tools):
+            kwargs["on_text_delta"] = reply_stream.feed
+            kwargs["on_text_reset"] = reply_stream.reset
         try:
             if accepts_gate:
                 completion = await complete_with_tools(messages, **kwargs)
@@ -3198,8 +3313,23 @@ class BotApp:
                 channel_id=request.channel_id,
                 channel_kind=request.channel_kind,
             )
-            async with self._model_gate:
-                text = await model.complete(plain_messages())
+            if reply_stream is not None:
+                await reply_stream.reset()
+            complete_stream = getattr(model, "complete_stream", None)
+            if (
+                reply_stream is not None
+                and callable(complete_stream)
+                and self._accepts_stream_kwargs(complete_stream)
+            ):
+                async with self._model_gate:
+                    text = await complete_stream(
+                        plain_messages(),
+                        on_text_delta=reply_stream.feed,
+                        on_text_reset=reply_stream.reset,
+                    )
+            else:
+                async with self._model_gate:
+                    text = await model.complete(plain_messages())
             return text, False
         # 工具原文、查询与参数都不进 history_context：KB 资料只属这一轮（D-43）。
         return completion.text, attempted or bool(completion.used_tools)

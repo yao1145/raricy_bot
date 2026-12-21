@@ -49,6 +49,13 @@ from .comment_models import (
     normalize_uuid,
     strip_comment_content,
 )
+from .generation_models import (
+    GenerationCancelResult,
+    GenerationChunkAck,
+    GenerationCompleteResult,
+    GenerationCreateResult,
+    GenerationStatusResult,
+)
 from .models import (
     LOBBY,
     Author,
@@ -85,6 +92,10 @@ _CHAT_USERS_PATH: str = "/api/chat/users"
 _CLIPBOARD_PREFIX: str = "/api/clipboard"
 _VOTES_PREFIX: str = "/api/votes"
 _IMAGES_PREFIX: str = "/api/images"
+_GENERATIONS_PREFIX: str = "/api/chat/generations"
+# 生成任务 id 与服务端稳定标识（状态/错误码）的形态上限；只用于拼路径与过滤回显。
+_GENERATION_ID_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_GENERATION_TOKEN_RE: re.Pattern[str] = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _MAX_COMMENT_RESPONSE_BYTES: int = 8 * 1024 * 1024
 _MAX_COMMENT_TREE_NODES: int = 10000
 
@@ -152,6 +163,27 @@ def _user_items(payload: object) -> list[Any] | None:
 def _messages_path(channel_id: str) -> str:
     """频道消息接口路径。"""
     return f"{_CHANNELS_PREFIX}/{channel_id}/messages"
+
+
+def _generation_path(generation_id: str, suffix: str = "") -> str:
+    """生成任务接口路径；id 会拼进 URL，只接受安全字符。"""
+    if not isinstance(generation_id, str) or not _GENERATION_ID_RE.fullmatch(generation_id):
+        raise ValueError("generation_id 形态不合法")
+    return f"{_GENERATIONS_PREFIX}/{generation_id}{suffix}"
+
+
+def _strict_int(value: object) -> int | None:
+    """只接受真正的整数（含负数），bool 与浮点数一律视为非法。"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _generation_token(value: object) -> str | None:
+    """过滤服务端回显的状态/错误标识；不在稳定 token 形态内的一律丢弃。"""
+    if isinstance(value, str) and _GENERATION_TOKEN_RE.fullmatch(value):
+        return value
+    return None
 
 
 def _content_id(value: str, length: int, *, kind: str) -> str:
@@ -228,13 +260,31 @@ def _effective_port(parsed: urllib.parse.SplitResult) -> int | None:
 
 
 class SiteError(Exception):
-    """站点接口错误；`status` 为站点 code，0 表示网络层错误（结果不确定）。"""
+    """站点接口错误；`status` 为站点 code，0 表示网络层错误（结果不确定）。
 
-    def __init__(self, status: int, message: str, retry_after: float | None = None) -> None:
+    生成接口（§7.8）在失败信封里额外携带稳定的机器标识；这里保留可解析的安全
+    子集，供调用方按 `error_code` 分支，绝不按中文 `message` 匹配。
+    """
+
+    def __init__(
+        self,
+        status: int,
+        message: str,
+        retry_after: float | None = None,
+        *,
+        error_code: str | None = None,
+        next_seq: int | None = None,
+        generation_status: str | None = None,
+        retryable: bool | None = None,
+    ) -> None:
         super().__init__(message)
         self.status = status
         self.message = message
         self.retry_after = retry_after
+        self.error_code = error_code
+        self.next_seq = next_seq
+        self.generation_status = generation_status
+        self.retryable = retryable
 
 
 class ImageFetchError(Exception):
@@ -428,6 +478,150 @@ class SiteClient:
             raise self._error_from_payload(response, payload)
 
         return self._parse_sent_message(payload, channel_id)
+
+    # --- 生成任务接口（chat-bot.md §7.8）-------------------------------------
+
+    async def create_generation(
+        self,
+        channel_id: str,
+        *,
+        client_request_id: str,
+        reply_to: int | None = None,
+    ) -> GenerationCreateResult:
+        """创建生成任务；同一 `client_request_id` 的重放返回同一个任务。"""
+        if (
+            not isinstance(client_request_id, str)
+            or not client_request_id
+            or len(client_request_id) > 128
+        ):
+            raise ValueError("client_request_id 形态不合法")
+        body: dict[str, Any] = {"client_request_id": client_request_id}
+        if reply_to is not None:
+            if isinstance(reply_to, bool) or not isinstance(reply_to, int) or reply_to <= 0:
+                raise ValueError("reply_to 必须是正整数")
+            body["reply_to"] = reply_to
+        payload = await self._generation_request(
+            "POST", f"{_CHANNELS_PREFIX}/{channel_id}/generations", json_body=body
+        )
+        generation_id = payload.get("generation_id")
+        next_seq = _strict_int(payload.get("next_seq"))
+        idle_timeout_ms = _strict_int(payload.get("idle_timeout_ms"))
+        max_duration_ms = _strict_int(payload.get("max_duration_ms"))
+        if (
+            not isinstance(generation_id, str)
+            or not _GENERATION_ID_RE.fullmatch(generation_id)
+            or next_seq is None
+            or next_seq < 1
+            or idle_timeout_ms is None
+            or idle_timeout_ms < 1
+            or max_duration_ms is None
+            or max_duration_ms < 1
+        ):
+            # 幂等键仍在，调用方可用同一 client_request_id 重试创建。
+            raise self._error(0, "generation create response malformed")
+        return GenerationCreateResult(generation_id, next_seq, idle_timeout_ms, max_duration_ms)
+
+    async def append_generation_chunk(
+        self, generation_id: str, *, seq: int, delta: str
+    ) -> GenerationChunkAck:
+        """提交一个生成片段；同内容重放同一 seq 是幂等的。"""
+        if isinstance(seq, bool) or not isinstance(seq, int) or seq <= 0:
+            raise ValueError("seq 必须是正整数")
+        if not isinstance(delta, str) or not delta:
+            raise ValueError("delta 必须是非空字符串")
+        path = _generation_path(generation_id, "/chunks")
+        payload = await self._generation_request(
+            "POST", path, json_body={"seq": seq, "delta": delta}
+        )
+        accepted_seq = _strict_int(payload.get("accepted_seq"))
+        next_seq = _strict_int(payload.get("next_seq"))
+        revision = _strict_int(payload.get("revision"))
+        if (
+            accepted_seq is None
+            or accepted_seq < 1
+            or next_seq is None
+            or next_seq < 2
+            or revision is None
+            or revision < 1
+        ):
+            raise self._error(0, "generation chunk response malformed")
+        return GenerationChunkAck(accepted_seq, next_seq, revision)
+
+    async def complete_generation(
+        self, generation_id: str, *, last_seq: int
+    ) -> GenerationCompleteResult:
+        """完成生成并发布正式消息；可证明未发布的失败抛携带 `error_code` 的 SiteError。"""
+        if isinstance(last_seq, bool) or not isinstance(last_seq, int) or last_seq < 0:
+            raise ValueError("last_seq 必须是非负整数")
+        path = _generation_path(generation_id, "/complete")
+        response, payload = await self._request_envelope(
+            "POST", path, json_body={"last_seq": last_seq}
+        )
+        if payload["code"] == 401:
+            await self._relogin()
+            response, payload = await self._request_envelope(
+                "POST", path, json_body={"last_seq": last_seq}
+            )
+        if payload["code"] != 200:
+            raise self._error_from_payload(response, payload)
+        status = _generation_token(payload.get("status"))
+        message_id = _strict_int(payload.get("message_id"))
+        if status != "completed" or message_id is None or message_id <= 0:
+            raise self._error(0, "generation complete response malformed")
+        raw_message = payload.get("chat_message")
+        chat_message: ChatMessage | None = None
+        if isinstance(raw_message, Mapping):
+            try:
+                chat_message = ChatMessage.from_dict(raw_message)
+            except ValueError:
+                chat_message = None
+        return GenerationCompleteResult(
+            status=status,
+            message_id=message_id,
+            error=_generation_token(payload.get("error")),
+            chat_message=chat_message,
+        )
+
+    async def cancel_generation(self, generation_id: str) -> GenerationCancelResult:
+        """取消生成任务；已终态时原样返回已有终态（不会撤回已发布消息）。"""
+        path = _generation_path(generation_id, "/cancel")
+        payload = await self._generation_request("POST", path, json_body={})
+        status = _generation_token(payload.get("status"))
+        if status is None:
+            raise self._error(0, "generation cancel response malformed")
+        return GenerationCancelResult(status=status, error=_generation_token(payload.get("error")))
+
+    async def get_generation(self, generation_id: str) -> GenerationStatusResult:
+        """查询自己的生成任务状态；只读，不推进任何已读。"""
+        path = _generation_path(generation_id)
+        payload = await self._generation_request("GET", path)
+        status = _generation_token(payload.get("status"))
+        next_seq = _strict_int(payload.get("next_seq"))
+        revision = _strict_int(payload.get("revision"))
+        if status is None or next_seq is None or revision is None:
+            raise self._error(0, "generation status response malformed")
+        message_id = _strict_int(payload.get("message_id"))
+        if message_id is not None and message_id <= 0:
+            message_id = None
+        return GenerationStatusResult(
+            status=status,
+            next_seq=next_seq,
+            revision=revision,
+            message_id=message_id,
+            error=_generation_token(payload.get("error")),
+        )
+
+    async def _generation_request(
+        self, method: str, path: str, *, json_body: Any = None
+    ) -> Mapping[str, Any]:
+        """生成接口的公共同步请求：401 重登一次后重试，其余非 200 抛带标识的 SiteError。"""
+        response, payload = await self._request_envelope(method, path, json_body=json_body)
+        if payload["code"] == 401:
+            await self._relogin()
+            response, payload = await self._request_envelope(method, path, json_body=json_body)
+        if payload["code"] != 200:
+            raise self._error_from_payload(response, payload)
+        return payload
 
     async def probe_chat(self) -> None:
         """读一条大区消息，用于探测 403 禁言/权限是否恢复；异常时抛 SiteError。"""
@@ -1398,7 +1592,6 @@ class SiteClient:
         """传输层异常（含超时）统一映射为 SiteError(0, ...)。"""
         log_event(self._logger, logging.WARNING, "site.network_error", error=type(exc).__name__)
         return self._error(0, f"{type(exc).__name__}: {exc}")
-
     def _decode(self, response: httpx.Response) -> Mapping[str, Any]:
         """解析统一信封；JSON 非法、非对象或 code 非 int 一律 malformed。"""
         status = int(response.status_code)
@@ -1420,7 +1613,20 @@ class SiteClient:
         if not isinstance(message, str) or not message:
             message = f"code={code} http={int(response.status_code)}"
         retry_after = _parse_retry_after(response) if code == 429 else None
-        return self._error(code, message, retry_after)
+        next_seq = _strict_int(payload.get("next_seq"))
+        if next_seq is not None and next_seq < 0:
+            next_seq = None
+        raw_retryable = payload.get("retryable")
+        retryable = raw_retryable if isinstance(raw_retryable, bool) else None
+        return SiteError(
+            code,
+            self._redactor.redact(message),
+            retry_after,
+            error_code=_generation_token(payload.get("error")),
+            next_seq=next_seq,
+            generation_status=_generation_token(payload.get("status")),
+            retryable=retryable,
+        )
 
     async def _request_envelope(
         self, method: str, path: str, *, params: Any = None, json_body: Any = None

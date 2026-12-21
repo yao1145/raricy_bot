@@ -1,5 +1,57 @@
 # 远程 Linux 服务器部署指南
 
+## 2026-10-20 迁移至 rocky2-ts
+
+当前生产主机为 `ssh rocky2-ts`。本次迁移现有凭据与运行数据，保持单副本及原功能开关。
+下文早期部署记录中的 `rocky` 是旧主机；日常运维应连接新主机。
+
+| 服务 | 新主机部署位置 | 运行方式与管理入口 |
+|---|---|---|
+| raricy_bot | `/opt/raricy_bot` | `docker compose`；运维端口仅在容器内 |
+| raricy_capital | `/opt/raricy-funds`；配置 `/etc/raricy-funds`；数据 `/var/lib/raricy-funds` | `raricy-funds.service`；`127.0.0.1:8137` |
+| raricy_auto_checkin | `/opt/raricy/app`；数据 `/opt/raricy/data`；独立密钥 `/opt/raricy/key` | `raricy-checkin` 容器；`127.0.0.1:5000` |
+
+机器人沿用镜像 `raricy-bot:kb-model-tool-20261013-192011`，100 个 Python 模块与旧实例一致；
+801 个部署文件、22 个持久数据文件、78 个归档文件在启动前逐项核对哈希。
+配置、环境变量、知识库、稿库、记忆、画像及配额账本保留。
+
+资金服务的 168 个运行文件（含账本、历史备份、日志与独立传输的凭据）校验一致。
+先以 `live: false` 验证两只基金登录与恢复状态、创建内部备份，再恢复原 `live: true` 配置。
+应用代码与原虚拟环境保留，目标系统安装 Python 3.12.15。
+签到服务在新主机使用旧运行镜像作为离线构建基础重建源码，21 个代码文件和 19 项依赖版本一致；
+7 个数据文件和独立密钥校验一致，19 个账号可解密，打卡与转账定时配置保留。
+
+切换后，机器人 `/livez`、`/readyz`、`/archivez` 均为 200；资金服务两只基金已登录、
+网络健康、无运行错误；签到健康、打卡状态及转账状态接口均为 200。三个服务已启用自动启动。
+验收未手动触发站内消息、签到、转账或交易；生产调度沿用原配置运行。
+
+旧主机两个容器均已停止，Docker 重启策略设为 `no`；资金服务已停止并禁用开机启动。
+两个容器停止时超过 30 秒等待上限，退出码为 137；停机快照及目标数据库完整性检查均通过。
+机器人启动时有一条 `app.cleanup_failed error=OperationalError`：旧实例日志中也有 123 次，
+属于已有清理故障，根因尚未定位，当前健康探针正常。
+
+迁移备份位置：机器人两端均为 `/opt/raricy_bot/.deploy-backups/migrate-rocky2-20261020`；
+另两个服务在旧主机 `/home/rocky/.raricy-migrate-20261020`、新主机 `/root/.raricy-migrate-20261020`。
+备份含敏感数据，目录限制访问；资金凭据与管理令牌独立传输，未混入应用及数据归档。
+旧主机原数据保留。回退须先停止新实例，并将切换后的最新数据按同一单写者流程迁回；
+不能直接启动旧副本或用迁移前账本覆盖新数据。
+
+## 2026-12-21 聊天流式输出部署（rocky2-ts）
+
+已将聊天主回复切换到站点生成任务接口（chat-bot.md §7.8，D-170），运行镜像为
+`raricy-bot:chat-streaming-20261221-2305`，由旧镜像 `raricy-bot:kb-model-tool-20261013-192011`
+增量构建（只替换 site-packages 中的 `raricy_bot` 包并清理旧字节码）。部署配置在
+`/opt/raricy_bot/config.yaml` 的 `behavior` 下新增 `streaming_enabled: true`。
+
+部署前一致性备份位于 `/opt/raricy_bot/.deploy-backups/chat-streaming-20261221-230244`，
+含旧 `config.yaml`、旧 `docker-compose.override.yml`、旧源码树与 SQLite `bot.db` 快照。
+变更模块在容器内哈希与验收源码一致；容器 healthy，`site.login`/`sse.connected` 正常，
+用部署后的 `SiteClient` 对真实站点创建并取消生成任务成功（未提交分块、未发布消息）。
+
+离线验证：新增 generation 客户端、稳定前缀、流式发送器、模型/工具流式与 App 集成用例，
+相关模块与回归共 662 项通过，另有 3 项 App 流式端到端用例通过；真实聊天流式观感与
+真实工具轮流式仍待用户在站内发消息验收。旧主机 rocky 上的机器人容器保持停止。
+
 ## 全局记忆与旧个人命令退役升级
 
 全局管理使用管理员私聊中的 `list`、`suggest <内容>`、`approve`、`reject`、`delete` 五条命令。

@@ -249,6 +249,146 @@ class OpenAIModelClient:
 
             return text
 
+    async def complete_stream(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        on_text_delta: Callable[[str], Awaitable[None]],
+        on_text_reset: Callable[[], Awaitable[None]] | None = None,
+        require_complete: bool = False,
+        max_input_tokens: int | None = None,
+    ) -> str:
+        """以流式方式调用 chat.completions；每个正文增量立即交给 `on_text_delta`。
+
+        与 `complete` 同样的重试纪律：可重试错误与空回复最多重试一次，但已经向调用方
+        转发过增量后，必须能通过 `on_text_reset` 撤回未完成的预览才允许重试。
+        返回值与 `complete` 一致：完整正文 strip 后的字符串。
+        """
+        attempt = 0
+        while True:
+            self._check_input_budget(messages, (), max_input_tokens)
+            started = time.monotonic()
+            parts: list[str] = []
+            finish_reason: str | None = None
+            refusal = False
+            forwarded = False
+            stream: Any = None
+            try:
+                stream = await self._client.chat.completions.create(
+                    model=self._cfg.model,
+                    messages=messages,
+                    temperature=self._cfg.temperature,
+                    max_tokens=self._cfg.max_output_tokens,
+                    stream=True,
+                )
+                async for chunk in stream:
+                    text_delta, finish, refused = self._stream_delta(chunk)
+                    if refused:
+                        refusal = True
+                    if finish is not None:
+                        finish_reason = finish
+                    if text_delta:
+                        parts.append(text_delta)
+                        forwarded = True
+                        await on_text_delta(text_delta)
+            except Exception as exc:  # 任何异常都必须映射为 ModelError
+                error = self._map_error(
+                    exc,
+                    stage=STAGE_FIRST_ROUND,
+                    duration_ms=elapsed_ms(started),
+                )
+                retryable = error.retryable and (
+                    not forwarded or on_text_reset is not None
+                )
+                if not retryable or attempt + 1 >= _MAX_ATTEMPTS:
+                    if error.retryable and not retryable:
+                        raise ModelError(
+                            error.kind,
+                            False,
+                            http_status=error.http_status,
+                            stage=error.stage,
+                            duration_ms=error.duration_ms,
+                        ) from exc
+                    raise error from exc
+                if forwarded and on_text_reset is not None:
+                    try:
+                        await on_text_reset()
+                    except Exception:
+                        raise error from exc
+                attempt += 1
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "model.retry",
+                    attempt=attempt,
+                    **error.log_fields(),
+                )
+                continue
+            finally:
+                await self._close_stream(stream)
+
+            if require_complete and (
+                finish_reason not in _FINISH_STOP_ONLY or refusal
+            ):
+                raise ModelError(_completion_kind(finish_reason), False)
+            text = "".join(parts).strip()
+            if not text:
+                error = ModelError(
+                    "empty",
+                    True,
+                    stage=STAGE_FIRST_ROUND,
+                    duration_ms=elapsed_ms(started),
+                )
+                if attempt + 1 >= _MAX_ATTEMPTS:
+                    raise error
+                if forwarded and on_text_reset is not None:
+                    await on_text_reset()
+                attempt += 1
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "model.retry",
+                    attempt=attempt,
+                    **error.log_fields(),
+                )
+                continue
+            return text
+
+    @classmethod
+    def _stream_delta(
+        cls, chunk: Any
+    ) -> tuple[str | None, str | None, bool]:
+        """从一帧流式响应取 (正文增量, finish_reason, 是否拒答)。"""
+        choices = cls._field(chunk, "choices") or []
+        if not choices:
+            return None, None, False
+        choice = choices[0]
+        finish = cls._field(choice, "finish_reason")
+        if not isinstance(finish, str) or not finish:
+            finish = None
+        delta = cls._field(choice, "delta")
+        text = cls._field(delta, "content")
+        if not isinstance(text, str):
+            text = None
+        refused_raw = cls._field(delta, "refusal")
+        refused = isinstance(refused_raw, str) and bool(refused_raw.strip())
+        return text, finish, refused
+
+    @staticmethod
+    async def _close_stream(stream: Any) -> None:
+        """尽力关闭流；关闭失败不得覆盖主流程的结果或异常。"""
+        if stream is None:
+            return
+        close = getattr(stream, "close", None)
+        if not callable(close):
+            return
+        try:
+            result = close()
+            if hasattr(result, "__await__"):
+                await result
+        except Exception:
+            pass
+
     async def aclose(self) -> None:
         """关闭底层 SDK 与其 http 客户端。"""
         await self._client.close()

@@ -122,6 +122,7 @@ Key、会话 Cookie；用户名不是密钥。
 
 - 信封成功判据为 `code == 200`；发消息的 `message` 可为消息对象。spider 裸 JSON 读口单独解析。
 - 聊天发送遇 401 重登时，`before_retry` 同步守卫在重登前后复查截止时间及会话代次，失效则不进行第二次 POST（D-153、D-154）。
+- 生成任务接口（§7.8，D-170）：`create_generation` / `append_generation_chunk` / `complete_generation` / `cancel_generation` / `get_generation` 复用 Cookie 会话与 401 重登一次重试（创建按 `client_request_id`、分块按 `seq+delta`、完成按 `last_seq` 幂等，重放安全）。成功响应形状非法按 `SiteError.status == 0` 的不确定结果处理；错误信封额外解析稳定的 `error_code`、`next_seq`、`generation_status`、`retryable`，调用方只按机器标识分支。
 - 不设置 `Origin` / `Referer`，登录并保存的 Cookie 不得出现在日志或错误正文。
 - `open_stream` 独立设置 300 秒读超时，不继承普通请求的 20 秒默认值。
 - 博客、评论等原匿名读口现须带会话 Cookie（D-104）；辅助读取的 401 不触发额外重登录。
@@ -233,6 +234,13 @@ DM 按频道，公开链用 `lobby-thread:<root_id>`，重启保留归属但不�
 （在途终结因存储阻塞等病态原因未结）也会放弃等待、让关闭继续，代价是丢掉那一笔本地记账
 （预留的结清仍由 `quota.note_sent` 的取消保护兜住）。
 
+流式回复（D-170，`core/stream_sender.py::ReplyStream`）：`MessageSender.stream_reply()` 创建会话，
+`feed(delta)` 经 `stream_outbound.StreamingOutbound` 计算稳定前缀并按约 200ms 合包提交分块，
+`finish(send_text)` 用最终 `prepare_outbound(..., max_chars)` 结果补齐并 `complete`，`reset()` 在工具改口或
+重试前取消旧任务，`abort()` 放弃本轮。首个可发送片段出现时才预留配额并创建任务；发布前任何失败
+取消任务、释放预留并返回 `None` 让 App 回退一次性发送；`complete` 成功才写 `sent_replies` 与转正配额，
+`failed` 终态按稳定 `error` 映射退出原因，结果不确定时只查任务状态与频道消息、绝不重新发布。
+
 ## 14. `core/worker.py`
 
 入口：[模型客户端与 WorkerPool](../../src/raricy_bot/core/worker.py)。
@@ -251,6 +259,11 @@ SDK `max_retries=0`，重试只由本层控制：网络错误、429、5xx 最多
 裸 `asyncio.Queue` 取请求：工作器只领取**可运行会话**的一条请求（`get_runnable`），本条结束
 经 `task_done` 清 active、有积压则把会话放回可运行队列队尾。同会话严格串行且不占执行容量；
 容量口径与关闭语义见 D-118。
+
+聊天流式（D-170）：`OpenAIModelClient.complete_stream()` 以 `stream=True` 转发正文增量，重试纪律与
+`complete()` 相同，但已转发增量后仅在 `on_text_reset` 能撤回预览时才重试；`ToolCallingModelClient`
+的 `complete_with_tools()` 接受 `on_text_delta` / `on_text_reset`，首轮带工具时先输出正文又改口调用
+工具会先重置预览，工具后的最终轮（无工具）流式输出。不支持回调的客户端保持原有非流式路径。
 
 ## 15. `ops.py`
 
@@ -290,6 +303,12 @@ POST；已送达的消息仍结算，但代次失效后不写回短期历史（D
 消费者装配（`acquire_account_lock`、`_start_after_login`）**之前**：真实 `user.id` 与
 期望值不符就关闭 `SiteClient` 与 `Store`、抛 `SiteIdentityMismatch("account_identity_mismatch")`
 （异常类型在 `assembly.py`，消息是稳定类别码）。此时 SSE、评论与记忆一条都还没起。
+
+聊天流式输出（D-170）：`behavior.streaming_enabled=true` 时，`_handle_request` 为主模型文本回复创建
+`ReplyStream` 并把 `feed`/`reset` 作为模型回调传入；提前发送上限由 `_stream_emit_limit` 按最小截断
+切点的一半计算（DM 自动记忆披露额外预留）。流式发送返回 `None` 表示发布前失败，App 回退既有
+`_send_message` 一次性发送；返回 `SendResult` 时与一次性路径同样更新已送达记录、禁言状态与历史。
+通知、本地提示、图片附件、评论与定时发文不走流式。
 
 ## 16.1 评论子系统
 
