@@ -31,14 +31,19 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 PACKAGING_DIR = REPO_ROOT / "packaging" / "light"
 DEFAULT_STAGING = REPO_ROOT / "build" / "light-staging"
 
-# Light 闭包 = raricy_bot − mcp/ − blog/ − 完整版 CLI 入口（设计 §4.2、§4.3）。
-# `mcp/` 与 `blog/` 只服务完整版；`raricy_bot/__main__.py` 是完整版 CLI 入口
-# （装配工具客户端与两个工厂），Light 的 Worker 入口是 `raricy_launcher.worker_main`。
-LIGHT_EXCLUDED_PACKAGES: tuple[str, ...] = ("mcp", "blog")
+# Light 闭包 = raricy_bot − mcp/ − blog/ − submissions/ − 完整版 CLI 入口（设计 §4.2、§4.3、§64）。
+# `mcp/`、`blog/` 与 `submissions/` 只服务完整版；`raricy_bot/__main__.py` 是完整版 CLI 入口
+# （装配工具、发文与投稿工厂），Light 的 Worker 入口是 `raricy_launcher.worker_main`。
+LIGHT_EXCLUDED_PACKAGES: tuple[str, ...] = ("mcp", "blog", "submissions")
 LIGHT_EXCLUDED_MODULES: tuple[str, ...] = ("__main__.py",)
 
-# staged 源码中禁止出现的导入：MCP SDK、核心 MCP 子系统与完整版发文子域（§4.2）。
-FORBIDDEN_IMPORT_ROOTS: tuple[str, ...] = ("mcp", "raricy_bot.mcp", "raricy_bot.blog")
+# staged 源码中禁止出现的导入：MCP SDK、核心 MCP 子系统、完整版发文与投稿子域（§4.2、§64）。
+FORBIDDEN_IMPORT_ROOTS: tuple[str, ...] = (
+    "mcp",
+    "raricy_bot.mcp",
+    "raricy_bot.blog",
+    "raricy_bot.submissions",
+)
 
 # staging 里的顶层包：只有指向它们的导入要做闭包判定。
 _PACKAGE_ROOTS: tuple[str, ...] = ("raricy_bot", "raricy_launcher")

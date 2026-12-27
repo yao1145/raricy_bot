@@ -676,7 +676,8 @@ CHECK 一起维护，变更须处理旧行。
 
 [BlogConfig / BlogTaskConfig](../../src/raricy_bot/config.py)：日上限默认 2、可配 1–5；
 任务 must/maybe，UTC+8 的 HH:MM 调度；prompt/drafts_dir 恰选一个，目录相对配置文件解析。
-停机点不补发，不支持多实例共用账号。
+停机点不补发，不支持多实例共用账号。任务另可选 `prefer_submissions: bool = False`：
+为 true 且 `submissions.enabled` 时到点先按 §64 / D-173 抽投稿，池空再退回本任务自身来源。
 
 ### 53.3 能力
 
@@ -695,7 +696,10 @@ CHECK 一起维护，变更须处理旧行。
 文章详情使用 `GET /api/blogs/:id`，要求成功信封及 `blog` 对象，再提取本轮标题与正文；
 与搜索共用有界读取，带会话 Cookie，读取失败不自动重登。发布请求只发送文档允许的
 title、description、content、category_id、visibility 五个键；SiteClient 默认 `internal`，
-可显式传入 `link` / `public`，非法可见性在网络前拒绝。当前定时任务沿用 `internal`，没有可见性配置或持久字段。
+可显式传入 `link` / `public`，非法可见性在网络前拒绝。普通定时任务与池空退回稿库时沿用
+`internal` 默认与任务 `category_id`（无可见性配置字段）；`prefer_submissions` 任务抽中投稿时，
+`BlogPublisher.publish` 的可选仅关键字参数 `category_id=None` 与 `visibility=<投稿行 visibility>`
+会覆盖本次出站请求，替代旧版「所有定时任务一律 internal」的说法（D-173、§64）。
 只有合法业务信封可判明确拒绝；HTTP 状态本身不能证明未发布。
 成功需合法 blog_id。标题搜索有界且可能隐藏栏目，空结果不能证明未发布。
 
@@ -727,7 +731,10 @@ system 是静态写作规则加 system 末段的当前时间片段（§54）、�
 ### 53.10 投递与对账
 
 [BlogPublisher](../../src/raricy_bot/blog/publisher.py)：确认会话与原账号→事务预留→一次 POST→分类终结。
-不确定结果只对账，不自动重投；唯有明确 429 的稿库来源允许同指纹累计少于 3 次时重试。
+`publish(run, task, prepared, *, category_id=_USE_TASK_CATEGORY, visibility=None)` 默认行为与
+旧版一致（未传 `visibility` 时不给 `client.publish_blog` 传该关键字）。不确定结果只对账，
+不自动重投；唯有明确 429 的 `file` 来源（稿库及 `prefer_submissions` 投稿）允许同指纹累计
+少于 3 次时重试（投稿重试由 §64 队列桥优先发起）。
 对账须唯一精确标题、稳定作者 ID 与正文指纹吻合；分页/正文读取触顶则本轮不确认。
 累计 12 次仍不确认就停止自动查询，保留 unconfirmed 与占额。
 
@@ -748,6 +755,8 @@ PublishOutcome.post_id 是否为 None 决定 status 是运行态还是投递态�
 
 仅脱敏待发布标题、指纹与必要状态/调度元数据落 SQLite；描述、正文、提示词和模型请求/响应不落。
 日志只记任务、稳定状态、标题长度和站方 ID，不记标题正文、搜索词或指纹（D-107）。
+用户投稿正文不入 SQLite 与日志，但按需求以 `.md` 文件保存在 `submissions` 专用目录并长期保留，
+见 D-172 与 §64 的显式边界扩展。
 
 ### 53.14 验证
 
@@ -2119,3 +2128,134 @@ user 数据，system 为静态常量；输入输出均脱敏。JSON 严格限制
 
 迁移成功后停用旧个人资料的读取、写入与自动提取，旧公开副本先撤回，共同记忆继续原契约。
 清空保留迁移墓碑，防止重新使用旧私有文件。旧个人命令统一退役（D-167），画像关闭按 D-165。
+
+## 64. Logos 用户投稿（`submissions/`）
+
+已实现、**默认关闭**（`submissions.enabled: false`），仅完整版打包；真实站点 OAuth 与发布验收
+待人工完成，操作与验收清单见 [USAGE.md 用户投稿章节](../usage/USAGE.md)。决策依据见
+D-171–D-173；媒体上传契约见 [audio-bot.md](../materials/audio-bot.md) 与
+[image-bot.md](../materials/image-bot.md)；OAuth 依据上游 `docs/oauth.md`（提交 `35f59460`）。
+
+### 64.1 职责边界与打包
+
+- `src/raricy_bot/submission_records.py`（包外纯数据模块）：常量、状态集合、`DrawCandidate`、
+  `SubmissionRow`、`SubmissionSession`、`SubmissionCreateResult` 与纯函数 `weighted_pick`。
+  它在 Light 闭包内安全（只依赖标准库与 `blog_records`），供 `store.py` 与 `submissions/` 共用。
+- `src/raricy_bot/submissions/`：`oauth.py`（OAuth HTTP 客户端）、`parse.py`（四格式解析与
+  `antiword` 子进程）、`media.py`（本地预检、魔数/Pillow 校验、转存与改写）、`service.py`
+  （投稿编排与原子落盘）、`queue.py`（`SubmissionQueue` 桥接 `BlogService`）、`web.py`
+  （`SubmissionWebServer` aiohttp 服务）、`assembly.py`（完整版工厂）与 `static/`。
+  `tools/build_light.py` 的 `LIGHT_EXCLUDED_PACKAGES` 与 `FORBIDDEN_IMPORT_ROOTS` 排除
+  `submissions` / `raricy_bot.submissions`，`light.spec` `excludes` 同步排除。
+- `app.py` 只认识 `assembly.py` 里的 `SubmissionServiceLike`（`start`/`stop` Protocol）与注入的
+  `submission_service_factory`；`config.submissions.enabled=true` 而缺工厂时构造期抛
+  `AssemblyError("submission_service_factory_required")`。`__main__.py` 注入
+  `submissions.assembly.build_submission_service`。
+
+### 64.2 配置与凭据
+
+`SubmissionConfig`（`config.py`，默认 `enabled=False`）：`enabled`、`host`（默认 `127.0.0.1`）、
+`port`（默认 `8081`，1..65535 且不得等于 `ops.port`）、`public_origin`（默认
+`https://logos.raricy.com`，去尾斜杠后不得带 path/query/fragment/userinfo；仅
+`localhost`/`127.0.0.1`/`::1` 允许 `http://`）、`storage_dir`（默认 `./data/submissions`，相对
+配置文件目录解析；派生 `files_dir = storage_dir/files`、`tmp_dir = storage_dir/tmp` 与
+`redirect_uri = public_origin + "/oauth/callback"`）、`session_ttl_seconds`（默认 604800）、
+`max_upload_bytes`（默认 60 MiB）、`oauth_timeout_seconds`（默认 15）、只从环境变量进入的
+`oauth_client_id` / `oauth_client_secret`（字段 `repr=False`）。
+
+启用校验（`enabled=true`）：`blog.enabled` 必须为 true；`blog.tasks` 至少一项
+`prefer_submissions=true`；OAuth 两个环境变量 `LOGOS_OAUTH_CLIENT_ID` 与
+`LOGOS_OAUTH_CLIENT_SECRET` 非空（经 `Secrets` 注入 `parse_config`），缺失抛 `ConfigError`
+（`kind=KIND_MISSING`）；`storage_dir` 不得与稿库、知识库、记忆目录重叠或包住 `db_path`
+（允许位于 `data/` 目录内）。反向不卡：`submissions.enabled=false` 时允许任务预写
+`prefer_submissions=true`，此时 `BlogService` 拿到 `submissions=None`，按原任务逻辑执行。
+
+### 64.3 持久表与状态机（`store.py` `_SCHEMA` 追加式建表）
+
+- `submissions`：`id`（32 位十六进制 UUID 文本 PK）、`author_sub`、`author_name`（仅内部 DB
+  使用，任何 API 均不返回）、`anonymous`（0/1）、`origin_kind`（`original`/`repost`）、
+  `category`（`治愈`/`搞笑`/`扎心`/`励志`/`哲思` CHECK）、`visibility`
+  （`internal`/`link`/`public` CHECK）、`title`（脱敏后标题）、`file_name`（`<id>.md`）、
+  `content_hash`、`hash_version`（=1）、`day`（UTC+8 `YYYY-MM-DD`）、`status` CHECK ∈
+  `{queued, selected, published, unconfirmed, retry_wait, rejected, abandoned, failed}`、
+  `site_blog_id`、`reason`、`created_at`、`updated_at`、`drawn_at`。
+  只有 `queued` 属于候选池；`queued` 行的总数即参与抽稿计算的候选数。
+- `submission_media(kind, sha256, site_id, created_at, PK(kind, sha256))`：媒体哈希去重缓存，
+  只记元数据，绝不自动删除缓存指向的床文件。
+- `submission_sessions(token_hash PK, user_sub, username, avatar_url, created_at, expires_at)`：
+  只存会话 token 的 SHA-256。
+- `submission_oauth_states(state_hash PK, next_path, expires_at)`：一次性 state 的 SHA-256。
+
+关键 Store 事务（均在 `_execute` 的 `_conn_lock` 内完成）：
+- `create_submission`：先查 `author_sub` 在 `day` 的 `COUNT(*) < 5`，再查同 `content_hash` 不在
+  `submissions` 的非终态/占用态（`queued/selected/published/unconfirmed/retry_wait`）且不在
+  `blog_posts`（同 `self_user_id`），全通过才插入 `queued` 行；否则返回对应稳定拒绝原因。
+- `draw_submission(now, uniform)`：读取全部 `queued` 行 -> `weighted_pick` 按作者
+  `math.log(n+2)` 权重抽作者再组内均匀抽一篇 -> 同事务 `UPDATE` 为 `selected` 并写 `drawn_at`。
+  不删除也不改写磁盘 `.md`。
+- `record_submission_outcome`：`post_id is None` 且 `run_status == RUN_FAILED`（POST 前探活失败）
+  退回 `queued`（清 `drawn_at`）；`post_id is None` 且 `skipped` 记 `failed`；有 `post_id` 时读
+  `blog_posts` 行映射状态与 `site_blog_id`（`inflight` 映射为 `unconfirmed`）。写库异常向上抛，
+  遵循「写库失败停发」。
+- `sync_submission_statuses` / `recover_submission_state`：前者只同步在 `blog_posts` **已有**
+  对应行的 `selected/unconfirmed/retry_wait` 记录（不碰可能正处本进程在途窗口的无投递行
+  `selected`）；后者在启动时处理全部遗留 `selected`（有投递行对齐，无投递行标 `failed` +
+  `interrupted`）。
+
+### 64.4 文档解析与媒体改写契约
+
+- 文件后缀白名单 `.md`、`.docx`、`.doc`、`.txt`（大小写不敏感），不信任 MIME 声明。
+  `.md`/`.txt` 按 UTF-8-sig 再 GB18030 解码，统一 `\n` 并去 C0 控制符（除 `\n`/`\t`）。
+- `.docx`：标准库 zip/XML，拒绝加密条目、`DOCTYPE`/`ENTITY`，`document.xml` ≤30 MiB、包内未
+  压缩总大小 ≤150 MiB、单媒体 ≤10 MiB；媒体路径必须解析在 `word/media/` 内。段落、标题
+  （Heading1–6/标题 1–6）、列表、粗斜体删除线、外链超链接、管道表按序转为 Markdown；
+  `r:embed` 图片按原位置产出 `MediaChunk`，`r:link` 外链图片输出 `![](url)` 不动。
+- `.doc`：`antiword -m UTF-8.txt input.doc` 在 `tmp_dir` 下的独立 `TemporaryDirectory` 内运行，
+  固定文件名防参数注入，15 秒超时 kill 并回收，stdout 写临时文件后有界读 ≤4 MiB；失败统一
+  返回固定文案 `SUBMISSION_ERR_DOC_FAILED`，非零退出/stderr 原文不进异常与日志。只提纯文本。
+- 媒体上传与改写（`media.py`）分**两遍**：先用 `_LocalCheckUploader` 纯本地空跑校验并算出预览
+  长度（假 ID 与真实 ID 同为 10 位，长度一致），任何格式、base64、大小、像素、图片 >5、音频 >3、
+  `<cattca` 或本地相对路径引用问题在**任何网络上传前**拒绝；通过后才用真实 `MediaUploader`
+  上传并改写。`MediaUploader` 用 `asyncio.Lock` 串行上传并查/写 `submission_media` 缓存。
+  床侧 `SiteError` 映射只看 `status`：429→429 限频文案，400/413→400 拒绝文案，401/403→502 权限
+  提示，`0`→503 不确定未自动重试文案，其余→502。单次媒体上传失败即整篇 `SubmissionReject`，
+  不入 `submissions`、不占每日 5 篇名额。图片/音频上传响应的 10 位 ID 不可信时 `SiteClient`
+  抛 `SiteError(0)`，绝不自动重投。
+- 最终正文结构：`"> 类别：{category}\n> 类型：{自创|转载}\n\n" + 改写后正文`，经
+  `prepare_draft` 后序列化为 `---\n` + `title/description` YAML + `---\n` + 正文（读回解析逐字
+  一致），同目录临时文件 `0o600` 写入并 `os.replace` 原子落盘，再调 `create_submission` 入库；
+  入库被拒或异常时删除这一个刚写的 `<id>.md`（不影响床上媒体与缓存）。
+
+### 64.5 Web 路由与安全契约
+
+监听独立端口（不复用 `ops.py` 的 8080，互不影响 `/livez`/`/readyz`）。静态文件只从启动时
+预读的 `app.css`、`app.js`、`icon.svg` 三个固定键返回；其余路径一律 404。
+
+| 路由 | 鉴权 | 说明 |
+|---|---|---|
+| `GET /` | 公开 | 未登录回落地页（登录入口与规则文案，无任何投稿数据）；已登录回 `static/index.html` |
+| `GET /auth/login` | 公开 | 生成随机 state 入表（10 分钟），种 `SameSite=Lax` state Cookie，`302` 到 `{site.base_url}/oauth/authorize`（`response_type=code`、`scope=profile`、精确 `redirect_uri`）；`next` 仅允许单 `/` 开头的本地路径 |
+| `GET /oauth/callback` | Cookie+state 双校验 | `hmac.compare_digest` 比对 Cookie 与 query 的 `state` 后原子消费 DB state（一次性、防重放）；code 换 token 取 userinfo 后即丢弃 token，签发本站 `logos_session` 并 `302` 到本地 `next_path`；失败回固定中文 HTML 页 |
+| `POST /auth/logout` | 同源 Origin | 删服务端会话行并清 Cookie |
+| `GET /api/me` | 会话 | 返回 `username`、`avatar_url`、`today_used`、`daily_limit`、`categories`、上限常量（不回 `sub`） |
+| `GET /api/my/submissions?page=N` | 会话 | 只查本人行（每页固定 20，含 `total`），每项含 `id/title/category/origin_kind/anonymous/visibility/status/status_label/status_hint/blog_url/created_at/day`；不含 `author_sub`、`author_name`、正文或文件名 |
+| `POST /api/submissions` | 会话 + 同源 Origin | 只收 `multipart/form-data`；字段白名单 `title/input_mode/content/anonymous/origin_kind/category/visibility/file`，拒绝未知与重复字段；`input_mode` 为 `paste` 或 `file` 且互斥（另一模式有内容返回 400 `MODE_CONFLICT`）；`anonymous` 只认 `"1"`/`"0"`；成功回 200 `{code:200, item}` |
+
+安全头（中间件 + `on_response_prepare` 双保险）：`X-Content-Type-Options: nosniff`、
+`X-Frame-Options: DENY`、`Referrer-Policy: same-origin`、`Content-Security-Policy`（严格
+`'self'` 脚本与样式，禁内联脚本/内联 `style=`）、非静态响应 `Cache-Control: no-store`。
+同源 Origin 校验：取 `Origin`（缺失时取 `Referer` 的 origin 部分）解析为
+`(scheme, host, 端口)`，与 `public_origin` 精确相等，否则 403。前端所有用户字符串只用
+`textContent`/`createElement` 渲染，不用 `innerHTML`，不调用原生 `alert`/`confirm`/`select`。
+
+### 64.6 与 BlogService 的装配顺序
+
+`BotApp` 在 `_start_after_login` 中**先启动投稿子系统**（内部先 `recover_submission_state`、建
+`0o700` 目录、起 Web 监听），再启动 `BlogService`（其 `start()` 对 `submissions` 的恢复幂等、
+随后 `recover_blog_state`）；Web 启动运行期异常按可选子系统软隔离（记
+`app.submission_start_failed` 仅异常类名、停半成品并置空，不影响聊天与 `blog`；`AssemblyError`
+仍向上抛）。`_shutdown` 先停 `submission_service` 再停 `blog_service`，然后才关 `SiteClient` 与
+`Store`；Web `AppRunner(shutdown_timeout=5.0)` 有界清理，自有 OAuth `httpx.AsyncClient` 在
+`stop()` 中 `aclose()`。`BlogService` 的 `prefer_submissions` 分支在既有日预算预检之后执行，
+抽中上下文仅存于串行消费器的单次运行字段并在 `_publish` 后即清；每轮只读对账成功后同步一次
+投稿状态。

@@ -187,6 +187,19 @@ PYTHONPATH=src python tools/capture_mcp_fixture.py \
 只需精确首次 `@机器人用户名` 或直接回复它的评论即可触发；评论与聊天使用独立队列和配额，
 每条成功的评论回复都会真实通知被回复的人。评论轮询故障不影响聊天与健康端点。
 
+### 用户投稿站点（`logos.raricy.com`）
+
+`submissions.enabled: true`（默认 `false`）时，机器人在独立端口（默认 `8081`）提供一个需要
+raricy.com OAuth 登录（`profile` scope）的投稿网页。用户可粘贴正文或上传 `.md/.docx/.doc/.txt`，
+选择匿名/实名（作者名或 `匿名` 写入摘要）、转载/自创、五类别（治愈/搞笑/扎心/励志/哲思）与
+可见性（默认 `link`）。内嵌 base64 与 `.docx` 内嵌图片会转到 Logos 图床/音频床并改写为
+`[@ID]` / `[@音频/ID]`（已是链接的不动），改写结果存为 `.md` 文件并进入后端候选池。
+每晚 20:00 按作者权重 `log(n+2)` 抽一篇投稿（抽中即移出候选池、保留 `.md`），池空退回原
+「连载文学」稿库；限额为每人每天 5 篇、每篇 20 万字、5 张图、3 个音频。候选池不在网页展示，
+只有「投稿」与「我的投稿」。服务器部署见
+[DEPLOYMENT.md](docs/usage/DEPLOYMENT.md#用户投稿站点部署)，规则与验收待办见
+[USAGE.md](docs/usage/USAGE.md#用户投稿站点)，契约见 D-171–D-173 与 INTERFACES §64。
+
 ## Docker
 
 ```bash
@@ -198,6 +211,9 @@ export EXA_API_KEY=你的ExaKey
 # export AMAP_MAPS_API_KEY=你的高德Key
 # export WOLFRAM_APP_ID=你的WolframAppID
 # export ZHIHU_ACCESS_SECRET=你的知乎密钥
+# 启用用户投稿站点（submissions.enabled: true）时再设置；不要写进 config.yaml
+# export LOGOS_OAUTH_CLIENT_ID=你的OAuthClientID
+# export LOGOS_OAUTH_CLIENT_SECRET=你的OAuthClientSecret
 
 docker compose up -d
 docker compose logs -f bot
@@ -315,6 +331,7 @@ docker compose logs -f bot
 | `memory/` | 共同/私有记忆、公开投影、画像持久化与原子写入 |
 | `persona/` | 用户画像访谈、来源采样、生成与更新、命令编排 |
 | `blog/` | 定时发文的稿库/生成、调度、投递与只读对账 |
+| `submissions/`、`submission_records.py` | 用户投稿 OAuth Web、文档解析与媒体转床、加权抽稿队列（仅完整版打包） |
 | `logging_setup.py`、`redact.py` | 白名单日志、取值类型与出站脱敏；凭据登记中心 |
 | `error_archive.py` | 永久错误归档：JSONL 分片、只增不删、只读查询与校验 |
 
@@ -325,7 +342,8 @@ docker compose logs -f bot
 
 运行期每 `storage.cleanup_interval_seconds`（默认 1 小时）清理一次，启动时也清理一次。
 聊天、评论和定时发文共用 SQLite；**正文一律不落库**。发文允许保存脱敏后的待发布标题、
-指纹和必要元数据，详见 D-107。
+指纹和必要元数据，详见 D-107。用户投稿按需求把改写后的正文保存在专用磁盘目录的 `.md`
+文件中（默认 `./data/submissions/files`，不删除）并永不写入 SQLite，详见 D-172。
 
 | 数据 | 保留 |
 | --- | --- |

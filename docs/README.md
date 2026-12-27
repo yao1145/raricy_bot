@@ -14,7 +14,8 @@
 | 跨模块行为与代码入口 | [INTERFACES.md](design/INTERFACES.md) |
 | 用户画像（Linux 完整版） | [功能介绍与使用建议](usage/PERSONA_INTRO.md)；[USAGE.md §3.5](usage/USAGE.md#35-用户画像-persona)：命令与审查流程；[INTERFACES.md §63](design/INTERFACES.md#63-用户画像linux-完整版)：采样、存储、更新与访问契约 |
 | 本次代码审查四项修复的问题、理由与替代关系 | [DESIGN_DECISIONS.md](design/DESIGN_DECISIONS.md) 的 D-115–D-118；已实施，一次性计划见[归档索引](ARCHIVE.md) |
-| 行为的理由、例外与取舍 | [DESIGN_DECISIONS.md](design/DESIGN_DECISIONS.md)（D-1–D-170；网页读取见 D-163，用户画像见 D-164–D-166，个人记忆命令退役见 D-167，全局记忆管理见 D-168，模型自主知识库检索见 D-169，聊天流式输出见 D-170） |
+| 行为的理由、例外与取舍 | [DESIGN_DECISIONS.md](design/DESIGN_DECISIONS.md)（D-1–D-173；网页读取见 D-163，用户画像见 D-164–D-166，个人记忆命令退役见 D-167，全局记忆管理见 D-168，模型自主知识库检索见 D-169，聊天流式输出见 D-170，用户投稿 OAuth/落盘/抽稿见 D-171–D-173） |
+| 用户投稿站点（logos.raricy.com，默认关闭，真实站点验收待做） | [使用与部署说明](usage/USAGE.md#用户投稿站点)；跨模块契约 [INTERFACES.md §64](design/INTERFACES.md#64-logos-用户投稿submissions) 与 D-171–D-173 |
 | 系统提示词规范 | [SYSTEM_PROMPTS.md](design/SYSTEM_PROMPTS.md)；文档不参与运行，配置提示词须同步到部署配置，静态附加说明须同步 `texts.py`；第三类静态来源（表情包，由已校验的部署配置渲染）见 §1.10、D-119 |
 | 用户命令、隐私说明、定时发文操作与待验收项 | [USAGE.md](usage/USAGE.md) |
 | 图像生成与编辑（完整版） | [使用方式](usage/USAGE.md#34-image-与-image-edit)、[部署配置](usage/DEPLOYMENT.md#图像接口配置)、[跨模块契约](design/INTERFACES.md#62-图像生成与编辑) |
@@ -36,6 +37,7 @@
 | [comment-bot.md](materials/comment-bot.md) | 评论、通知与限频契约，同上 |
 | [blog-bot.md](materials/blog-bot.md) | 博客读写契约，用户于 2026-09-30 提供的原文；未附上游提交号，SHA-256：`1496554cd5d7d563a82e935c7e52051235bb34f7fa8fbc6b848fb338fc7415bd` |
 | [image-bot.md](materials/image-bot.md) | 整份同步网站图床契约，上游 `6f7245fa`（2026-10-09）；SHA-256：`c2c1495bbfae843df811ba6822d208ad7b89a9035cb08d4019f02c3069fcaa9a` |
+| [audio-bot.md](materials/audio-bot.md) | 整份同步网站音频床契约，上游提交 `611c3deabc0f3a774dc81784df505f21738f241f`；SHA-256：`8268c6e06847244f4f169d523111ce0483c00218cea0f90bff71d2e8b7f77128` |
 | [SITE_DOCS_SOURCE.md](materials/SITE_DOCS_SOURCE.md) | 知识库的许可、锁定版本、逐篇来源与更新复核步骤；改 `knowledge/` 前阅读 |
 | [推文-Logos-发布稿.md](materials/推文-Logos-发布稿.md) | 机器人形象发布文案 |
 | [推文-长期记忆-发布稿.md](materials/推文-长期记忆-发布稿.md) | 长期记忆 Beta 的对外发布文案 |

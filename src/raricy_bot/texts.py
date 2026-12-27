@@ -1165,3 +1165,91 @@ PERSONA_CHANGE_CLEARED_TEXT: str = "已清空"
 PERSONA_CHANGE_DISABLED_TEXT: str = "已关闭"
 
 PERSONA_CHANGE_UPDATED_TEXT: str = "自动更新"
+
+# --- Logos 用户投稿（INTERFACES §64）------------------------------------------
+# 只写固定说明，不回显用户正文、文件名、上游 message 或任何凭据。
+
+SUBMISSION_ERR_NOT_LOGGED_IN: str = "请先登录后再投稿"
+SUBMISSION_ERR_CSRF: str = "请求来源校验失败，请刷新页面后重试"
+SUBMISSION_ERR_MULTIPART: str = "请使用表单提交投稿"
+SUBMISSION_ERR_UNKNOWN_FIELD: str = "提交内容包含不支持的字段"
+SUBMISSION_ERR_INPUT_MODE: str = "正文来源不合法，请选择粘贴正文或上传文件"
+SUBMISSION_ERR_MODE_CONFLICT: str = "粘贴正文与上传文件只能二选一，请切换正文来源后提交"
+SUBMISSION_ERR_TITLE_EMPTY: str = "请填写标题"
+SUBMISSION_ERR_TITLE_LEN: str = "标题长度需在 1 到 30 字之间"
+SUBMISSION_ERR_BAD_CATEGORY: str = "请选择有效的类别"
+SUBMISSION_ERR_BAD_ORIGIN: str = "请选择自创或转载"
+SUBMISSION_ERR_BAD_VISIBILITY: str = "请选择有效的可见性"
+SUBMISSION_ERR_FILE_REQUIRED: str = "请选择要上传的文件"
+SUBMISSION_ERR_FILE_EXT: str = "仅支持 .md、.docx、.doc、.txt 格式的文件"
+SUBMISSION_ERR_CONTENT_EMPTY: str = "正文不能为空"
+SUBMISSION_ERR_FILE_TOO_LARGE: str = "上传文件过大，请压缩图片或减少篇幅后重试"
+SUBMISSION_ERR_BODY_TOO_LARGE: str = "请求内容过大，请减少文件体积后重试"
+SUBMISSION_ERR_CONTENT_LEN: str = "改写后的正文超过 20 万字上限，请精简后再投"
+SUBMISSION_ERR_TEXT_ENCODING: str = "文本编码无法识别，请保存为 UTF-8 编码后重试"
+SUBMISSION_ERR_DOCX_INVALID: str = ".docx 文件已损坏或格式不受支持"
+SUBMISSION_ERR_DOC_FAILED: str = ".doc 文件解析失败，请确认文件未损坏或另存为 .docx 后上传"
+SUBMISSION_ERR_IMAGE_COUNT: str = "单篇图片最多 5 张（含内嵌图片与图片链接）"
+SUBMISSION_ERR_AUDIO_COUNT: str = "单篇音频最多 3 个（超出部分在博客中也不会显示播放器）"
+SUBMISSION_ERR_IMAGE_FORMAT: str = "图片格式不支持或文件损坏，请使用 PNG、JPEG、GIF、WebP 格式"
+SUBMISSION_ERR_IMAGE_TOO_LARGE: str = "单张图片超过 10 MB 上限，请压缩后再投"
+SUBMISSION_ERR_AUDIO_FORMAT: str = "音频格式不支持或内容与格式不符，仅支持 MP3、M4A、OGG（不支持 WAV/FLAC）"
+SUBMISSION_ERR_AUDIO_TOO_LARGE: str = "单个音频超过 10 MB 上限，请降低码率后再投"
+SUBMISSION_ERR_MEDIA_BASE64: str = "内嵌的 base64 媒体数据无法解码，请检查是否完整"
+SUBMISSION_ERR_MEDIA_LOCAL_REF: str = (
+    "正文中包含服务器无法读取的本地或临时路径媒体引用（图片/音频）；"
+    "请改用 .docx 内嵌媒体、base64 内嵌媒体或可访问的链接"
+)
+SUBMISSION_ERR_UNSUPPORTED_BLOCK: str = "正文包含不支持发布的互动小说块，请删除后再投"
+SUBMISSION_ERR_DAILY_LIMIT: str = "今天投稿已达 5 篇上限，请明天再投"
+SUBMISSION_ERR_DUPLICATE: str = "相同内容已在排队或已发布，请勿重复投稿"
+SUBMISSION_ERR_BED_QUOTA: str = "Logos 的图床或音频床剩余空间不足，本次投稿未入库，请联系站主处理"
+SUBMISSION_ERR_BED_BAD_REQUEST: str = (
+    "图床或音频床拒绝了媒体文件（可能是存储配额不足或格式校验未通过），本次投稿未入库"
+)
+SUBMISSION_ERR_BED_RATE_LIMIT: str = "媒体上传触发站点频率限制，请稍后再试（本次未占用投稿次数）"
+SUBMISSION_ERR_BED_FORBIDDEN: str = "媒体上传被拒绝（账号权限或禁言限制），请联系站主"
+SUBMISSION_ERR_BED_UPLOAD: str = "媒体转存未成功，本次投稿未入库，请稍后重试"
+SUBMISSION_ERR_BED_UNCONFIRMED: str = "媒体上传结果未确认，本次投稿未入库且未自动重试，请稍后重试或联系站主核对图床"
+SUBMISSION_ERR_DRAFT_INVALID: str = "投稿内容未通过发布前校验，请检查正文格式"
+SUBMISSION_ERR_OAUTH: str = "登录授权失败或已过期，请重新登录"
+SUBMISSION_ERR_OAUTH_STATE: str = "登录状态校验失败，请从首页重新发起登录"
+SUBMISSION_ERR_INTERNAL: str = "服务器处理失败，本次投稿未入库，请稍后重试"
+
+SUBMISSION_STATUS_LABELS: dict[str, str] = {
+    "queued": "排队中",
+    "selected": "已抽出",
+    "published": "已发布",
+    "unconfirmed": "结果确认中",
+    "retry_wait": "等待重试",
+    "rejected": "发布被拒",
+    "abandoned": "未发出",
+    "failed": "未发出",
+}
+SUBMISSION_STATUS_LABEL_DEFAULT: str = "状态未知"
+
+SUBMISSION_STATUS_HINTS: dict[str, str] = {
+    "queued": "在候选池中，每晚 20:00 参与随机抽取",
+    "selected": "已被抽出并移出候选池，正在投递",
+    "published": "已发布到 Logos 博客",
+    "unconfirmed": "投递结果尚未确认，系统只做只读核对，不会重复发布",
+    "retry_wait": "触发站点当日发布限额，将在后续日期优先重试",
+    "rejected": "正文或字段未通过站点发布校验，不会自动重投",
+    "abandoned": "达到投递重试上限或站点放弃重试，不会自动重投",
+    "failed": "本次投递未完成，不会自动重投",
+}
+
+# 未登录落地页与登录回调错误的页面文案（页面骨架在 submissions/web.py，正文文案集中在这里）。
+SUBMISSION_LANDING_INTRO: str = "Logos 用户投稿"
+SUBMISSION_LANDING_DESC: str = (
+    "登录 raricy.com 账号后即可向 Logos 投稿。每晚 20:00 从候选池中随机抽取一篇发布到 Logos 博客；"
+    "候选池为空时回到原连载稿库发文。"
+)
+SUBMISSION_LANDING_RULES: str = (
+    "规则说明：支持粘贴正文或上传 .md / .docx / .doc / .txt（旧版 .doc 仅提取纯文字）；"
+    "每篇正文最多 20 万字、图片最多 5 张、音频最多 3 个（MP3/M4A/OGG），每人每天最多投 5 篇。"
+    "内嵌 base64 与文档内嵌图片会自动转存到 Logos 图床与音频床，已是链接的媒体保持原样。"
+    "匿名投稿的摘要与署名显示为「匿名」，排队候选池不对网页公开。"
+)
+SUBMISSION_LANDING_LOGIN_TEXT: str = "使用 raricy.com 账号登录"
+SUBMISSION_BACK_HOME_TEXT: str = "返回首页"

@@ -67,6 +67,7 @@ from .assembly import (
     McpManagerLike,
     NoToolMcpManager,
     SiteIdentityMismatch,
+    SubmissionServiceLike,
 )
 from .capabilities import CAPABILITIES, Capability
 from .comments.quota import CommentQuotaGuard
@@ -298,6 +299,7 @@ class BotApp:
         mcp_manager: McpManagerLike | None = None,
         mcp_manager_factory: Callable[..., McpManagerLike] | None = None,
         blog_service_factory: Callable[..., BlogServiceLike] | None = None,
+        submission_service_factory: Callable[..., SubmissionServiceLike] | None = None,
         knowledge_service: KnowledgeService | None = None,
         memory_service: MemoryService | None = None,
         memory_writer: MemoryWriter | None = None,
@@ -334,6 +336,7 @@ class BotApp:
         self._registry.register(config.secrets.password)
         self._registry.register(config.secrets.llm_api_key)
         self._registry.register(config.secrets.image_api_key)
+        self._registry.register(config.secrets.oauth_client_secret)
 
         self._store = Store(
             config.storage.db_path,
@@ -459,6 +462,9 @@ class BotApp:
         self._blog_service_factory = blog_service_factory
         if config.blog.enabled and blog_service_factory is None:
             raise AssemblyError("blog_service_factory_required")
+        self._submission_service_factory = submission_service_factory
+        if config.submissions.enabled and submission_service_factory is None:
+            raise AssemblyError("submission_service_factory_required")
         # 知识库是本地只读能力：构造它不做任何 I/O，`enabled=false` 时连目录都不会被扫。
         self._kb = (
             knowledge_service
@@ -563,6 +569,7 @@ class BotApp:
         self._cleanup_task: asyncio.Task[None] | None = None
         # 定时发文同样默认关闭；启用时由独立服务托管扫描/消费/对账三个后台任务（§53.12）。
         self._blog_service: BlogServiceLike | None = None
+        self._submission_service: SubmissionServiceLike | None = None
         # 评论功能默认关闭；启用时由独立服务托管自己的队列与轮询任务。
         self._comment_service: CommentService | None = None
         self._comment_router: CommentRouter | None = None
@@ -890,6 +897,28 @@ class BotApp:
         # `blog.enabled=false` 时**整段跳过**：不构造、不建后台任务、不调模型、
         # 不访问发布接口 —— 旧部署升级后行为逐字节不变。
         # 装配位置在账号、Store、模型与 MCP 都就绪之后，共享 `_model_gate` 与 Registry。
+        # 投稿 Web 子系统先于定时发文启动：先完成遗留 selected 行恢复与目录准备，
+        # 再让 BlogService 恢复与扫描；Web 启动失败按可选子系统软隔离，不影响聊天与发文。
+        if self._config.submissions.enabled:
+            try:
+                self._submission_service = self._build_submission_service(user)
+                await self._submission_service.start()
+            except AssemblyError:
+                raise
+            except Exception as exc:
+                log_event(
+                    _logger,
+                    logging.ERROR,
+                    "app.submission_start_failed",
+                    error=type(exc).__name__,
+                )
+                broken_sub, self._submission_service = self._submission_service, None
+                if broken_sub is not None:
+                    try:
+                        await broken_sub.stop()
+                    except Exception:
+                        pass
+
         if self._config.blog.enabled:
             try:
                 self._blog_service = self._build_blog_service(user)
@@ -939,6 +968,19 @@ class BotApp:
             model=self._model,
             mcp_registry=self._mcp_manager.registry,
             model_gate=self._model_gate,
+            redactor=self._redactor,
+        )
+
+    def _build_submission_service(self, user) -> SubmissionServiceLike:
+        """经注入工厂构造投稿 Web 子域（§64）；共享 Store 与 SiteClient 但不拥有它们。"""
+        factory = self._submission_service_factory
+        if factory is None:
+            raise AssemblyError("submission_service_factory_required")
+        return factory(
+            config=self._config,
+            user=user,
+            store=self._store,
+            client=self._client,
             redactor=self._redactor,
         )
 
@@ -3760,6 +3802,9 @@ class BotApp:
         # 发文子域**最先**停（§53.12）：它同时用 MCP 与模型客户端，而这两者都在后面几步关闭；
         # 晚停就会在已经关掉的客户端上发起投递。`stop()` 只取消、不等 writer 自然结束 ——
         # 本函数的 10 秒总预算装不下一个 180 秒的生成。
+        submission_service, self._submission_service = self._submission_service, None
+        if submission_service is not None:
+            await submission_service.stop()
         blog_service, self._blog_service = self._blog_service, None
         if blog_service is not None:
             await blog_service.stop()

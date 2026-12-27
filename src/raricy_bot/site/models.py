@@ -310,6 +310,17 @@ class SiteImage:
 
 
 @dataclass(frozen=True)
+class SiteAudio:
+    """一条音频床音频的元信息（audio-bot.md §3.2）：10 位 ID 用于 `[@音频/<ID>]`。"""
+
+    id: str
+    filename: str
+    file_size: int
+    mime_type: str
+    url: str
+
+
+@dataclass(frozen=True)
 class ImageQuota:
     """账号图床配额（图床契约 §5）；单位统一为字节。
 

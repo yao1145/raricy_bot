@@ -35,6 +35,7 @@ from .data_lock import (
 from .error_archive import ArchiveError, ArchiveHandler, ErrorArchive, iter_entries, verify_segments
 from .mcp.assembly import build_mcp_manager
 from .mcp.tool_client import ToolCallingModelClient
+from .submissions.assembly import build_submission_service
 from .logging_setup import (
     get_logger,
     install_archive,
@@ -199,6 +200,7 @@ async def _serve(config: Config, archive: ErrorArchive | object | None) -> None:
         model_client_cls=ToolCallingModelClient,
         mcp_manager_factory=build_mcp_manager,
         blog_service_factory=build_blog_service,
+        submission_service_factory=build_submission_service,
     )
     loop = asyncio.get_running_loop()
     install_asyncio_exception_handler(loop)

@@ -52,6 +52,54 @@
 相关模块与回归共 662 项通过，另有 3 项 App 流式端到端用例通过；真实聊天流式观感与
 真实工具轮流式仍待用户在站内发消息验收。旧主机 rocky 上的机器人容器保持停止。
 
+## 2026-12-27 用户投稿站点上线（rocky2-ts）
+
+用户已授权上线，线上站点 `https://logos.raricy.com`（回调
+`https://logos.raricy.com/oauth/callback`）已部署并完成基础设施与公网 HTTPS 验证；真实用户 OAuth
+同意授权后的投稿与发文链路待用户浏览器验收（清单见 [USAGE.md](USAGE.md#用户投稿站点)）。
+
+- **运行镜像与代码**：新镜像 `raricy-bot:submissions-20261227-180638`，基于线上原镜像
+  `raricy-bot:chat-streaming-20261221-2305`（其 `site-packages/raricy_bot` 经哈希核对与 HEAD `9cefd3b`
+  逐文件一致）构建：`apt` 安装 `antiword`（腾讯内网镜像源，含 `UTF-8.txt` 映射）+
+  `pip install --no-deps --force-reinstall` 本地构建的 wheel（含 `submissions/static/*` 包数据）。
+  构建前在 `--read-only --network none` 下以 uid `10001` 做过 `load_config` / `antiword` / 静态文件预检。
+- **配置改动（服务器 `/opt/raricy_bot/config.yaml`）**：保留其余全部小节与 `偶发感想` 原值不动；
+  `blog.tasks` 删除 `新闻速览`，`连载文学` 由服务器的 `21:00` / `maybe` / `probability: 0.5` 改为
+  `tier: must`、`schedule: ["20:00"]`、`category_id: 4`、`drafts_dir: './drafts'`、
+  `prefer_submissions: true`（去掉 `probability`；池空退回 `./drafts` 连载稿库）。新增
+  `submissions` 段：`enabled: true`、`host: "0.0.0.0"`（容器内）、`port: 8081`、
+  `public_origin: "https://logos.raricy.com"`、`storage_dir: "./data/submissions"`（容器内
+  `/app/data/submissions`，位于 `bot-data` 卷）。`oauth_client_id/secret` 由用户提供，写入
+  `/opt/raricy_bot/.env`（权限保持 `0600`）的 `LOGOS_OAUTH_CLIENT_ID` / `LOGOS_OAUTH_CLIENT_SECRET`；
+  本地临时凭据文件 `.tmp` 核对 SHA-256 一致后已删除。用户提供的回调与代码路径完全一致。
+- **Compose 覆盖**：基础 `docker-compose.yml` 未改，`docker-compose.override.yml` 固定新镜像 tag、
+  注入两个 `LOGOS_OAUTH_*` 环境变量，并发布回环端口 **`127.0.0.1:18081:8081`**。**注意：本机宿主
+  `8081` 已被 `reactive-md-web`（Caddy file-server）占用，所以线上不能用宿主 `8081`**。切换命令使用
+  `docker compose up -d --no-build bot`（避免 Compose 按基础文件重新全量构建）。
+- **域名与 TLS（Cloudflare + 边缘 Caddy，不是宿主 Nginx）**：服务器公网 IPv4 为 `140.143.121.59`
+  （IPv6 `2402:4e00:c050:2800:6ece:2dc8:3a6a:0`），用机器上已有的 `CF_API_TOKEN` 创建
+  `logos.raricy.com` 的 `A` / `AAAA` 记录（`proxied=false`，TTL 120）。公网 80/443 由边缘 Caddy 容器
+  **`spiritality-test-edge-1`**（`network_mode: host`）监听，配置文件为
+  `/opt/spiritality-test/Caddyfile.dns`（挂载 `/etc/caddy/Caddyfile:ro,Z`），沿用了同文件里其它子域的
+  `tls { dns cloudflare {env.CF_API_TOKEN}; resolvers 1.1.1.1 1.0.0.1 }` DNS-01 配置。追加块已备份并
+  **原地写入**（不能用 rename/replace 覆盖单文件 bind mount，否则容器仍读旧 inode），执行
+  `caddy validate` 与 `caddy reload` 平滑重载。Let's Encrypt 证书已签发成功（严格 CA 校验通过）。
+  块内 `reverse_proxy` 指向 `127.0.0.1:18081`，含 `request_body { max_size 64MB }` 与 `read_timeout 180s`。
+- **备份位置**：机器人配置/`.env`/Compose/SQLite 一致性快照/原运行镜像信息位于
+  `/opt/raricy_bot/.deploy-backups/submissions-180638/`（`.env` 权限 `0600`；回滚用原
+  `image: raricy-bot:chat-streaming-20261221-2305` 并恢复对应 `config.yaml` / override 后
+  `docker compose up -d --no-build bot`）。Caddyfile 备份位于
+  `/opt/spiritality-test/.backups/Caddyfile.dns.before-logos-*`。另外宿主机 NAT 的 Docker 规则严格限定
+  `-d 127.0.0.1/32` 且 `docker-proxy` 只监听 `127.0.0.1:18081`；公网 `http://IP:18081` 外部 HTTP 请求
+  超时无法到达容器，只开放 Caddy 反代 HTTPS 入口。
+- **已验证与未验证边界**：已验证容器 healthy、`site.login`/`sse.connected`、`submission.web_started`、
+  回环与公网 HTTPS 落地页 200（含 CSP/`no-store`）、`/api/me` 401、静态资源 200、`/auth/login` 302 指向
+  `https://raricy.com/oauth/authorize` 且 `client_id`（哈希比对）、`redirect_uri`、`scope=profile`
+  精确一致、真实 Chrome 渲染零 JS/HTTP 报错、同机 `ling`/`fish`/`yaozi` HTTPS 仍 200。启动时仍出现
+  `app.cleanup_failed error=OperationalError`（本文件早先迁移记录中已存在的既有问题，非本次引入）。
+  另观察：本机所在腾讯云大陆机房对未备案子域的 **HTTP 80** 请求会在上游重定向到
+  `dnspod.qcloud.com/webblock`（`ling`/`fish` 也一样）；**HTTPS 443 正常**，OAuth 回调走 HTTPS 不受影响。
+
 ## 全局记忆与旧个人命令退役升级
 
 全局管理使用管理员私聊中的 `list`、`suggest <内容>`、`approve`、`reject`、`delete` 五条命令。
@@ -816,6 +864,10 @@ docker compose ps            # 看 STATUS 列
   但 compose 用的是 `expose`，**不是 `ports`** —— 它只对容器网络可见，宿主上根本没有这个端口。
   这是刻意的（决策 D-10）：运维端点不暴露到公网。
 - 因此 **firewalld / ufw 什么都不用配**，运维端点也不会暴露到公网。
+- **例外（默认关闭）**：启用用户投稿站点（`submissions.enabled: true`）时，需要在公网通过
+  `https://logos.raricy.com` 访问它，因此必须放行 443（或反代入口端口）入站并由宿主 Nginx/Caddy
+  反代到回环 `127.0.0.1:8081`；运维端口 `8080` 仍然只 `expose` 不发布，绝不因此暴露公网。
+  完整步骤见下文[用户投稿站点部署](#用户投稿站点部署)。
 
 要访问它们，从容器内部查：
 
@@ -1768,3 +1820,217 @@ sed -i 's#-#- ./config.yaml:/app/config.yaml:ro$#-#- ./config.yaml:/app/config.y
 - [ ] `config.yaml` 权限是 **644**（不是 600），容器用户 uid 10001 读得到
 - [ ] compose 的配置挂载带了 **`,Z`**，`getenforce` 为 Enforcing 时尤其必须
 - [ ] `docker compose version` 是 v2
+
+---
+
+## 用户投稿站点部署
+
+本节是 Logos 用户投稿 Web 子系统（`logos.raricy.com`）的唯一服务器部署与运维步骤来源；
+投稿规则与上线验收清单见 [USAGE.md 用户投稿站点](USAGE.md#用户投稿站点)。依据 D-171–D-173 与
+INTERFACES §64。目前**尚未在真实站点与生产主机执行验收**。
+
+### 1. 前置条件与网络变化
+
+- 默认部署只主动外连、无任何入站端口；启用投稿后，`logos.raricy.com` 需要被公网浏览器访问：
+  - DNS：为 `logos.raricy.com` 添加 A（和/或 AAAA）记录指向生产服务器（当前生产主机为
+    `rocky2-ts`，运维位置 `/opt/raricy_bot`）。
+  - 防火墙 / 云安全组：放行 HTTPS `443/tcp` 入站（若用 Let's Encrypt HTTP-01 签证书，再临时或
+    长期放行 `80/tcp` 供验证跳转；只允许回环访问应用端口 `8081`）。
+  - 仍然**不要**把运维端口 `8080` 用 `ports` 发布到公网；仓库 `docker-compose.yml` 示例回环绑定为
+    `"127.0.0.1:8081:8081"`，若宿主 `8081` 被占用（如 `rocky2-ts`），在 `docker-compose.override.yml`
+    改为其它回环端口（`rocky2-ts` 线上为 `"127.0.0.1:18081:8081"`）并同步反代上游端口。
+
+### 2. 注册 OAuth 应用并保管凭据
+
+站方 OAuth v1 依据上游 `docs/oauth.md`（提交 `35f594606780f0935cffe7d28e34fea581964606`）。
+有两种注册途径（任选其一）：
+
+1. **成员自助注册（推荐）**：用一个**注册满 7 天、未禁言的 core+** 账号登录 `raricy.com`，进入
+   「账号设置 → 开发接入 → 开发者中心」（`/settings/developer`）：
+   - 应用名（≤80 字），例如 `Logos 投稿站`；HTTPS 主页填 `https://logos.raricy.com`。
+   - 回调地址单独一行填 **`https://logos.raricy.com/oauth/callback`**——必须与配置生成的
+     `public_origin + "/oauth/callback"` **逐字符相等**（站方不做通配、不做前缀匹配）。不能带
+     片段 `#`、账号密码或通配主机；如需同时本机调试，可另加一行 `http://localhost:8081/oauth/callback`
+     （最多 10 行），但代码运行时只用单一 `redirect_uri`，本机调试应单独起一份配置。
+   - 提交后立即生效（无需审核），**`client_secret` 只完整展示一次**，当场复制保存到密码管理器。
+   - 注意配额与生命周期：每人最多 3 个应用（停用也占名额）；暂停/停用应用会吊销其全部令牌与
+     未兑换授权码，恢复后用户需重新授权；失去 core+ 资格后无法进开发者中心（站长不受限）。
+2. **站长 CLI / 后台**：在站点仓库执行
+   `npm run cli -- oauth create-app "logos-submissions" --homepage "https://logos.raricy.com" -d "Logos 用户投稿" --redirect-uri "https://logos.raricy.com/oauth/callback"`，
+   或由站主在 `/admin/oauth` 创建；同样当场保存一次性输出的 `client_secret`。
+
+凭据只通过环境变量注入，**绝不写进 YAML、Dockerfile 或 git**：
+
+```bash
+# 本地交互 shell（或 systemd EnvironmentFile；不要在命令行历史里留存明文时可用 read -s）
+export LOGOS_OAUTH_CLIENT_ID='这里填 client_id'
+export LOGOS_OAUTH_CLIENT_SECRET='这里填 client_secret'
+```
+
+使用 Docker Compose 时，Compose 会自动读取 `/opt/raricy_bot/.env` 做 `${...}` 插值，因此也可把
+上面两行写进 `.env`（`chmod 600 .env`；`.env` 已在 `.gitignore` 内，**机器人进程本身并不直接读
+`.env`**，是 Compose 把值插进 `environment:` 传给容器的；`docker-compose.yml` 已加好两个变量的
+透传，未启用投稿时留空不影响其它功能）。`client_secret` 会在 App 初始化时登记进全局
+`SecretRegistry`，日志与出站 Redactor 均脱敏。
+
+### 3. 镜像要求（含 `antiword`）
+
+- 完整 Dockerfile 已在 `python:3.12-slim-bookworm` 阶段通过 apt 安装 `antiword`（几 MB，自带
+  `UTF-8.txt` 映射）；`pip install .` 通过根 `pyproject.toml` 的 `package-data` 打包
+  `submissions/static/*` 静态页资源。
+- 如果沿用生产「增量替换 site-packages 里的 `raricy_bot` 目录」的快捷构建方式，**必须同时满足两件事**，
+  否则 `.doc` 上传全部失败或网页静态资源 404：
+  1. 在镜像里安装系统包 `antiword`（进入构建容器或以新 `Dockerfile` 执行
+     `apt-get update && apt-get install -y --no-install-recommends antiword`），并确认
+     `/usr/share/antiword/UTF-8.txt` 存在；
+  2. 用 `pip wheel .` 构建 wheel 后安装，或手工把源码树 `src/raricy_bot/submissions/static/`
+     目录原样复制到容器 `site-packages/raricy_bot/submissions/static/`（只拷 `.py` 会漏静态页）。
+- 镜像内无需 Node 运行投稿页，也没有新增任何 Python 第三方依赖（只用已有的 `aiohttp`/`httpx`/
+  `PyYAML`/`Pillow` 与标准库）。
+
+### 4. 反向代理（TLS 终结）示例
+
+> **`rocky2-ts` 线上实际接线（与本通用示例不同，优先看这里）**：该机 80/443 由边缘 Caddy 容器
+> `spiritality-test-edge-1`（`network_mode: host`）监听，配置文件 `/opt/spiritality-test/Caddyfile.dns`
+> 已含 `logos.raricy.com` 块（备份在 `/opt/spiritality-test/.backups/`）。后续改端口或改超时，必须
+> **原地改写**该文件（保持 bind mount inode），再执行
+> `docker exec spiritality-test-edge-1 caddy validate --config /etc/caddy/Caddyfile` 通过后
+> `docker exec spiritality-test-edge-1 caddy reload --config /etc/caddy/Caddyfile`。该机宿主 `8081`
+> 已被 `reactive-md-web` 占用，因此线上回环端口为 `127.0.0.1:18081:8081`，**不要**在 `rocky2-ts` 上启动
+> 下面的宿主 Nginx 去抢 80/443。下面 Nginx/Caddy 片段仅适用于没有边缘 Caddy 的其它新主机。
+
+通用独立 Nginx 主机示例（非 `rocky2-ts` 当前形态）：
+
+应用只监听纯 HTTP，公网必须经 HTTPS 反代访问。`public_origin` 配成 `https://logos.raricy.com` 后，
+后端只认浏览器 `Origin: https://logos.raricy.com`（与 `public_origin` 精确比较 scheme、主机、端口），
+与 Host 转发方式无关；为规范起见仍传 `Host $host`。所有跳转响应里的 `Location` 路径都是相对路径
+（`/oauth/callback` 回跳用 `/` 或白名单本地路径；去站方授权用的是绝对配置 URL），不会因反代 Host
+头拼出错误的 `http://` 回调。
+
+**Nginx 示例**（`/etc/nginx/conf.d/logos-submissions.conf`）：
+
+```nginx
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name logos.raricy.com;
+
+    ssl_certificate     /etc/letsencrypt/live/logos.raricy.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/logos.raricy.com/privkey.pem;
+
+    # 必须不小于 submissions.max_upload_bytes（默认 60 MiB = 60M）
+    client_max_body_size 64m;
+
+    location / {
+        proxy_pass http://127.0.0.1:8081;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        # 上传解析与媒体转存可能耗时，给足代理读超时
+        proxy_read_timeout 180s;
+    }
+}
+```
+
+**Caddy 示例**（`/etc/caddy/Caddyfile` 片段，Caddy 自动申请与续期证书）：
+
+```caddy
+logos.raricy.com {
+    request_body {
+        max_size 64MiB
+    }
+    reverse_proxy 127.0.0.1:8081 {
+        transport http {
+            read_timeout 180s
+        }
+    }
+}
+```
+
+### 5. `config.yaml` 与 Compose 配置及启用顺序
+
+本地 `config.yaml`（被 git 忽略）已预置以下结构；**默认把 `submissions.enabled` 写为 `false`**，
+因此在没配 OAuth 环境变量前重启机器人也不会因缺凭据而启动失败：
+
+- `blog.tasks` 中已删除 `新闻速览`；`连载文学` 改为 `schedule: ["20:00"]`、`prefer_submissions: true`，
+  保留 `name: "连载文学"`、`tier: must`、`category_id: 4`、`drafts_dir: ./drafts`；
+  `偶发感想` 保持不变。
+- `submissions:` 段含 `enabled`、`host`、`port: 8081`、`public_origin: https://logos.raricy.com`、
+  `storage_dir: ./data/submissions`、`session_ttl_seconds: 604800`、`max_upload_bytes: 62914560`、
+  `oauth_timeout_seconds: 15`。
+
+**Docker 内监听的特殊性**：`submissions.host: 127.0.0.1` 适合裸机本机 Nginx；但在 Docker 容器里，
+进程若只监听容器自身的 `127.0.0.1:8081`，Docker `ports` 从容器网桥转发进来的包就到不了它。
+所以容器部署必须设 **`submissions.host: 0.0.0.0`**（配合宿主 `127.0.0.1:8081:8081` 回环映射，
+宿主的非回环地址与公网 IP 仍然访问不到 8081）。
+
+按以下顺序启用，避免停聊或误启动失败：
+
+1. 先备份 `/opt/raricy_bot/config.yaml`、`docker-compose.yml`（及 override）与 SQLite（停容器后快照，
+   或用 SQLite 在线备份接口；保持单写者约束，备份时停机最简单）。
+2. 写好 Nginx/Caddy 配置与证书，先 `nginx -t`（或 `caddy validate`）确认语法通过但暂不急着重载
+   （端口还没起来时反代回 502 不影响机器人聊天）。
+3. 把 `LOGOS_OAUTH_CLIENT_ID`、`LOGOS_OAUTH_CLIENT_SECRET` 写入 `/opt/raricy_bot/.env` 并 `chmod 600`；
+   在 `/opt/raricy_bot/config.yaml` 设 `submissions.enabled: true`、`submissions.host: "0.0.0.0"`，
+   `submissions.port: 8081`；确认 `blog.enabled: true` 且 `连载文学` 带 `prefer_submissions: true`。
+4. 用配置加载做离线自检（不启动机器人、不发网络请求；在仓库目录挂载只读配置或本机环境执行）：
+   `python -c "import os; from raricy_bot.config import load_config; c=load_config('config.yaml'); print(c.submissions.enabled, c.submissions.redirect_uri)"`
+   （需先 export 两个 OAuth 环境变量；若报 `LOGOS_OAUTH_CLIENT_ID/SECRET` 缺失会先在这里暴露）。
+5. 重建并启动**单副本**容器：`docker compose up -d --build`，确认 `docker compose ps` 为 healthy，
+   `/livez`、`/readyz` 正常；重载 Nginx/Caddy 后访问 `https://logos.raricy.com/` 能看到落地页。
+   若投稿 Web 绑定端口失败，`app.submission_start_failed` 只停投稿 Web（软隔离），聊天与其它功能仍跑，
+   但 **blog 仍会从已有候选池抽稿**——因此上线前应确保 Web 已正常监听（日志 `submission.web_started`）
+   再观察首个 20:00 调度点。
+6. 在 raricy 站点 OAuth 授权完成后试投一篇测试稿，确认 `.md` 出现在
+   `/opt/raricy_bot` 的 `bot-data` 卷 `/app/data/submissions/files/<id>.md`（`0600` 权限），
+   然后按 [USAGE.md 验收清单](USAGE.md#用户投稿站点)逐项验收。
+
+### 6. 媒体床配额、去重缓存与安全清理
+
+- 投稿图片与音频上传到 **Logos 机器人账号**的图床/音频床。查询当前额度：
+  `GET /api/images/quota` 与 `GET /api/audio/quota`（需机器人会话），或登录站点 `/image` 与 `/audio` 页。
+  `core`/`admin` 各 50 MB，`owner` 100 MB；上传即公开（直链任何人可访问），200 次/小时。
+- SQLite 表 `submission_media(kind, sha256, site_id, created_at)` 是内容哈希去重缓存：命中缓存时
+  **不会调用上传接口、也不远程核对 ID 是否已被软删**。这带来一条必须遵守的运维纪律：
+  **不要随手软删 `.md` 仍引用的媒体**。要清理空间时按下面顺序做：
+  1. 找出要回收的候选 `site_id`（10 位 ID），在投稿目录里检查是否被任何留存 `.md` 引用
+     （容器内 `/app/data/submissions/files/` 会保留**全部**历史与在池 `.md`，已发布文章正文与之
+     一致，因此这里的引用检查同时覆盖了候选池与已发文章）：
+     ```bash
+     docker compose exec -T bot python -c '
+     import pathlib, sys
+     target = sys.argv[1]
+     files = pathlib.Path("/app/data/submissions/files").glob("*.md")
+     hits = [p.name for p in files if f"[@{target}]" in p.read_text(encoding="utf-8")
+             or f"[@音频/{target}]" in p.read_text(encoding="utf-8")]
+     print("referenced_by_md_count:", len(hits))  # 0 才说明本地留存稿都没引用它
+     ' '这里替换成要检查的10位ID'
+     ```
+     同时确认站内其他人工稿件也没有引用该 ID（站方图床本身不知道引用关系，图片直链 404 即裂图，
+     见 `image-bot.md` §6.3）。`hits` 非 0 一律不要删。
+  2. 只对确认**没有任何留存稿与文章引用**的图片/音频，在站点 `/image`、`/audio` 或由 Logos
+     账号调 `DELETE /api/images/:id`、`DELETE /api/audio/:id` 做**软删除**（软删立即归还配额，
+     但物理文件仍在服务器盘上做审计保留）。音频不能走图片删除接口。
+  3. **同步删除 `submission_media` 缓存行**（否则下次再有人投同一张图会复用已 404 的死 ID）：
+     在停容器维护窗口用 `sqlite3` 打开数据卷里的 `/app/data/bot.db`，执行
+     `DELETE FROM submission_media WHERE site_id = '<刚删的10位ID>';` 后提交退出，再启动容器
+     （保持单写者，绝不在机器人运行时用外部进程直接改库）。
+- 若配额经常打满，根本解决办法是减少低质量占用或调整站方账号角色配额（`owner` 100 MB 仍有限），
+  而不是提高 `max_upload_bytes` 或关闭预检；目前刻意不做「自动删撤回稿图片」的引用计数回收。
+
+### 7. 回滚与关闭
+
+- **只关投稿入口、保留抽稿**：设 `submissions.enabled: false` 后重启容器。Web 停止监听，
+  但已入库的 `queued` 投稿与 `.md` 文件原样保留；如果 `blog.tasks` 仍保留 `prefer_submissions: true`，
+  `BlogService` 在 `submissions.enabled=false` 时会拿到 `submissions=None`，任务**只按原稿库逻辑**跑、
+  不再抽投稿。要恢复关闭投稿前的纯连载节奏，把 `连载文学` 的 `schedule` 改回 `["09:00", "21:00"]`、
+  去掉 `prefer_submissions: true`（或改回 `false`）即可；`.md` 与 `submissions` 历史行不会被删。
+- **OAuth 凭据泄漏处理**：在 `/settings/developer` 或 `/admin/oauth` 暂停/停用该应用（会吊销
+  该应用全部 OAuth token），在服务端更换 `LOGOS_OAUTH_CLIENT_SECRET`（编辑应用若换发 secret 或
+  重新注册应用拿新 client_id），更新 `.env` 后重建容器。本站 `logos_session` 是自建会话，
+  停用 OAuth 应用不会立即清掉已签发的本站会话——如有紧急会话清理需求，停容器后备份并执行
+  `DELETE FROM submission_sessions;`（只清登录会话，不动投稿与配额表）再启动。
+- **DNS/反代下线**：关闭 `submissions.enabled` 并移除 Nginx `logos.raricy.com` server 块后，
+  记得同步回收安全组/防火墙 443 规则（若这台机器只用它做投稿入口）；机器人自身的 8080 运维
+  端口始终只在容器网络内，不需要也不应该做公网映射。

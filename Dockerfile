@@ -42,6 +42,12 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
+# 用户投稿的 .doc（Word 97-2003 二进制）用 antiword 提取纯文本（自带 UTF-8.txt 映射）。
+# 只装这一个几 MB 的包，不引入 LibreOffice；运行期子进程以非 root 在可写数据卷内执行。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends antiword \
+    && rm -rf /var/lib/apt/lists/*
+
 # node:22-bookworm-slim 与 python:3.12-slim-bookworm 使用同一 Debian 系列；
 # 只复制运行三个 stdio MCP 服务器所需的 Node 二进制与固定依赖。
 COPY --from=mcp-tools /usr/local/bin/node /usr/local/bin/node

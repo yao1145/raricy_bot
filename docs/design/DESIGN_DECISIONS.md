@@ -2313,3 +2313,98 @@ Controller 独立阻断旧个人请求。未知子命令只回本地说明，不
 站点每作者同时只允许一个活动任务，并发回复或超过创建限频时自然退化到一次性发送。分块按约 200ms
 合包，单块不超过 1024 UTF-16 单元，整条不超过 5000 单元与 512 块，最终正文仍受
 `behavior.max_output_chars` 截断。
+
+## D-171 Logos 投稿站 OAuth 登录与自建短期会话：不持久化 access_token，双因子校验 state
+
+用户投稿站点 `https://logos.raricy.com` 采用 raricy.com OAuth 2.0 v1（上游 `docs/oauth.md`，
+核对提交 `35f594606780f0935cffe7d28e34fea581964606`）：`authorization_code`、`scope=profile`、
+HTTP Basic 客户端鉴权调 `POST /api/oauth/token`，再带 Bearer 调 `GET /api/oauth/userinfo`
+取 `sub` / `username`。这两个端点返回**裸 JSON**（非站内 `code==200` 信封），且对 `/token`
+豁免 CSRF；机器人调用它们不设置 `Origin` / `Referer`。授权页只要求 raricy 登录、不要求 core+，
+因此普通 `user` 也能登录投稿；发布可见性因此由投稿人自选（默认 `link` 保证非 core 作者可读）。
+
+上游 v1 不支持 PKCE 且 `state` 仅透传（文档 §8 明确建议外部应用自行做服务端 state 校验），
+因此本站做双因子 state 校验：数据库 `submission_oauth_states` 只存 `state` 的 SHA-256、一次性
+原子消费并限 10 分钟有效；同时种短期 `SameSite=Lax`（回调跨站顶层 GET 能带回）的 HttpOnly
+state Cookie 并要求两者一致。登录成功后签发本站自己的随机 256 位会话 token（DB 只存 SHA-256），
+Cookie 为 `HttpOnly; Secure（https 时）; SameSite=Lax`，有效期默认 7 天（`session_ttl_seconds`）。
+OAuth `access_token` 只在登录瞬间读取 userinfo 时使用，随后立即丢弃、不写 SQLite 也不写 Cookie，
+避免每次访问都新铸 90 天 token 导致用户在站方绑定列表里堆积多条令牌（`oauth.md` §2.1）；代价是
+用户在站方解绑应用或被封禁后，本站既有会话在 TTL 到期或主动退出前仍有效，运维可调短
+`session_ttl_seconds`。所有写接口除 `SameSite=Lax` 外强制校验 `Origin`（缺失时回退 `Referer`）
+与 `public_origin` 精确同源，未启用 HTTPS 的公网 origin 在配置加载期直接拒绝（仅 localhost 例外）。
+`LOGOS_OAUTH_CLIENT_ID` 与 `LOGOS_OAUTH_CLIENT_SECRET` 只从环境变量读取，禁止写入 YAML；secret
+登记进全局 `SecretRegistry`（日志与出站 Redactor 双路脱敏）。网页安全头统一带严格 CSP
+（`script-src 'self'`、`style-src 'self'`、无内联脚本与内联 `style=`）、`nosniff`、`no-store`
+与 `frame-ancestors 'none'`。
+
+媒体床依据补充：图床沿用既有 `image-bot.md`；音频床依据上游
+[audio-bot.md](../materials/audio-bot.md)（上游提交 `611c3deabc0f3a774dc81784df505f21738f241f`，
+SHA-256 `8268c6e06847244f4f169d523111ce0483c00218cea0f90bff71d2e8b7f77128`），整份同步入
+`docs/materials/`，据此新增 `SiteClient.upload_audio` 与 `audio_quota`（`POST /api/audio` 单文件
+multipart、无压缩字段、顶层 `id` 10 位字母数字、429 在落盘前为确定拒绝、`code==200` 缺合法 id
+或 5xx/网络错误归 `SiteError.status == 0` 不确定且绝不自动重投，仅 401 允许重登一次后重发）。
+
+## D-172 投稿改写后 .md 落盘并保留：用户明确要求下的落盘边界扩展（补充 D-107）
+
+需求明确要求“将改写后的文件以 .md 的格式保存，并进入排队列表；抽走后保留原有 md 文件”。
+因此用户投稿正文在 `submissions.storage_dir/files/<uuid>.md` 落盘（默认 `./data/submissions`，
+容器内位于可写持久卷 `/app/data`，权限 0600、同目录临时文件原子替换），且抽出、发布或失败
+后都不删除。这是对 D-107「不写正文缓存文件」在**用户投稿子域**的明确扩展；D-107 对模型现写稿、
+草稿生成缓存以及 SQLite 不存正文的禁令保持不变——SQLite 的 `submissions` 表只存脱敏标题、
+`content_hash`、归属与分类/可见性/状态元数据，绝不存正文或摘要原文，`.md` 只含
+`title`/`description` 两个 front matter 键与最终正文，匿名投稿的 `.md` 里也不写真实用户名。
+
+媒体转存与改写规则由代码强制，不交给模型：
+- 内嵌 `base64` 图片/音频、`.docx` 内嵌图片上传至 **Logos 自己的图床/音频床**（用机器人会话而非
+  投稿人 OAuth token；OAuth v1 也只有 `profile` scope 不能代用户写站），分别改写为 `[@10位ID]`
+  与 `[@音频/10位ID]`。音频写 `音频/` 前缀是站方契约，博客每篇最多展开 3 个音频、超出只显示
+  字面量，因此本系统单文档音频硬限 3 个。
+- 已经是链接的媒体（`http(s)://`、`//`、站内 `/...`）与已有合法 `[@...]` token 原样不动；
+  服务端**从不下载用户给的外部 URL**（防 SSRF，也落实“链接不动”）。代码块与行内代码复用
+  `content_refs.protected_code_spans` 保护，不提取、不改写、不计数。
+- 图片上限 5 张按非代码区图片出现次数计（含新转存图片、已有 `[@10位]` 图片引用与外链图片），
+  防止用外链绕过 5 图上限；`data:` 媒体在替换前按出现次数计入。
+- 任何网络上传前先跑一次纯本地预检（base64 严格解码、魔数/Pillow 格式与像素校验、BMP 转 PNG、
+  音频只收 MP3/M4A/OGG、格式、大小与条数/长度上限），本地不合格即 0 上传拒绝；20 万字上限
+  在转存后的正文上按 UTF-16 units 计（预览假 ID 与真实 ID 同为 10 位，预览长度等于最终长度）。
+- 按 `(kind, sha256)` 在 `submission_media` 去重复用 10 位 ID，节省床配额与 200 次/小时限频。
+  一旦上传过就绝不因投稿后续失败自动软删：同哈希可能已被其他稿或已发文章引用，删了会裂图/失效。
+  床配额现实约束必须接受：Logos 若为 core/admin，图床与音频床各只有 50 MB，上传即公开；配额满
+  时新投稿失败并明确提示、不占每日 5 篇名额，由站主在 `/image`、`/audio` 清理无引用媒体。
+- `.docx` 用标准库 zipfile + ElementTree（不落盘解压条目、限未压缩总字节与单 XML 字节、禁
+  `DOCTYPE`/`ENTITY`）；`.doc` 用 Docker 内 `antiword` 子进程只提纯文本（内嵌图不提取），临时目录
+  放在 `storage_dir/tmp` 而非 `/tmp`（生产 Docker `read_only: true` 无 tmpfs）。
+- 含 `<cattca` 块的正文在入库前拒绝；投稿时写入的 `.md` 即 `prepare_draft` 脱敏/校验后的最终
+  出站文本，发布时再次解析预校验幂等，`submissions.content_hash` 与 `blog_posts.content_hash`
+  保持一致以供只读对账连接。
+
+## D-173 20:00 投稿优先与作者权重 log(n+2)：抽中即出池，状态机复用 D-108/D-109
+
+为复用既有调度去重、日预算预检、串行消费、占额预留与只读对账，投稿不另起一套发布调度器，
+而是在 `BlogTaskConfig` 增加 `prefer_submissions: bool = False`。部署上将原「新闻速览」任务
+删除、原「连载文学」改为只在 `20:00` 触发并设 `prefer_submissions: true`，保留任务名
+`连载文学`、`drafts_dir: ./drafts` 与任务 `category_id: 4`；「偶发感想」不变。
+- 到点先查有没有到期 `retry_wait` 的投稿（同任务名、`category_id IS NULL`、已到
+  `blog_posts.retry_after_day`、累计 POST 次数少于 3）；有则优先重试该篇、不抽新稿。
+- 否则在单个 Store 串行事务里按**作者权重** `log(n+2)` 抽作者，再在该作者 `queued` 稿件中按
+  `(created_at, id)` 排序均匀抽一篇（对数底不影响比例，`n` 只统计 `status='queued'` 候选稿）。
+  抽中即在同事务内把该行改为 `selected`，立即移出候选池并更新后续抽稿的 `n`，但 `.md` 文件保留。
+  抽到磁盘损坏稿标 `failed` 继续抽下一个（单次最多 50 次抽取上限），不会卡住整个 20:00。
+- 无到期重试且候选池无可抽稿件时，退回任务自身的 `drafts_dir`（原 `连载文学` 逻辑，栏目 4、
+  默认 `internal`），稿库也空则按原 `empty_queue` 跳过。
+- 投稿自身投递参数由调用覆盖传给 `BlogPublisher.publish`：`category_id=None`（未分类）、
+  `visibility` 取投稿行的三档之一；`source_kind` 因任务有 `drafts_dir` 记 `file`，使明确 429
+  自然进入 `retry_wait`。`BlogPublisher.publish` 不传 `visibility` 时保持原 4 参调用不变。
+- 结果回写边界：`post_id is None` 且运行态 `failed`（POST 前 `ensure_session` 失败、从未建
+  `blog_posts` 行也未发 POST）**安全退回 `queued`**；`post_id is None` 且预留被拒（`skipped`）
+  标 `failed`；`post_id` 非空一律以 `blog_posts` 状态映射回写，并通过对账循环同步
+  `submissions` 状态与 `site_blog_id`。预算预检发生在抽稿**之前**，日预算已满不会白白抽走稿。
+- 进程重启恢复：所有遗留 `selected` 行在扫描/消费启动前处理——有 `blog_posts` 行的对齐投递
+  状态（`inflight` 归 `unconfirmed` 交给 D-109 只读对账），没有投递行的标 `failed`
+  （`interrupted`），绝不自动塞回候选池造成重复发布。不确定结果只对账不重投、占额计费规则
+  完全沿用 D-108/D-109。投稿去重 `content_hash` 防止相同标题+正文撞车占用抽中名额。
+- 隐私与可见面：候选池（排队列表）不在网页展示——未登录不可见、登录后也不可见；登录用户
+  只看「投稿」与「我的投稿」（仅返回本人行、不返回 `author_sub`/`author_name`/正文，状态文案
+  由后端 `texts.py` 映射）。匿名投稿的 `description` 写 `匿名`、正文头也不写作者名，真实
+  `author_sub`/`author_name` 只存内部 DB 用于权重与本人查询。不做人工审核后台与网页撤回。

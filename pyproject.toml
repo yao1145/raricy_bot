@@ -32,6 +32,10 @@ dev = [
 where = ["src"]
 include = ["raricy_bot*"]
 
+[tool.setuptools.package-data]
+# 投稿站点静态页面与脚本随 wheel 打包；Light staging 排除整个 submissions/ 目录。
+raricy_bot = ["submissions/static/*"]
+
 [tool.pytest.ini_options]
 # pythonpath 让测试无需先安装包即可导入 raricy_bot
 pythonpath = ["src"]

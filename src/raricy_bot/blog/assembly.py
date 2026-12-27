@@ -61,6 +61,17 @@ def build_blog_service(
         client=client,
         clock=clock,
     )
+    submissions_queue = None
+    if config.submissions.enabled:
+        from ..submissions.queue import SubmissionQueue
+
+        submissions_queue = SubmissionQueue(
+            files_dir=config.submissions.files_dir,
+            store=store,
+            scope=scope,
+            clock=clock,
+            random=random,
+        )
     return BlogService(
         config=config,
         scope=scope,
@@ -71,4 +82,5 @@ def build_blog_service(
         clock=clock,
         sleep=sleep,
         random=random,
+        submissions=submissions_queue,
     )

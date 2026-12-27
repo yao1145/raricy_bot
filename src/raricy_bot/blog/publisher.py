@@ -68,6 +68,9 @@ RECONCILE_PAGE_SIZE: int = 50
 RECONCILE_MAX_FETCHES: int = 10
 
 
+_USE_TASK_CATEGORY: Any = object()
+
+
 class AccountChangedError(RuntimeError):
     """登录账号已不是领取时那个：本子域必须整体停止（旧记录只能用原账号恢复）。
 
@@ -97,7 +100,15 @@ class BlogPublisher:
         self._clock = clock
         self._logger = _logger
 
-    async def publish(self, run: Any, task: Any, prepared: PreparedDraft) -> PublishOutcome:
+    async def publish(
+        self,
+        run: Any,
+        task: Any,
+        prepared: PreparedDraft,
+        *,
+        category_id: Any = _USE_TASK_CATEGORY,
+        visibility: str | None = None,
+    ) -> PublishOutcome:
         """投递一篇已准备好的稿子；返回只带元数据的收尾结果。
 
         `prepared` 是**最终出站文本**：这里不再脱敏、不再截断、不重算指纹 ——
@@ -130,7 +141,11 @@ class BlogPublisher:
             )
             raise AccountChangedError()
 
-        category_id = getattr(task, "category_id", None)
+        effective_category_id = (
+            getattr(task, "category_id", None)
+            if category_id is _USE_TASK_CATEGORY
+            else category_id
+        )
         source_kind = SOURCE_FILE if getattr(task, "drafts_dir", None) else SOURCE_GENERATED
 
         # 3) 一个事务里复查状态、创建或复用投递行、`attempts += 1` 并预留当天额度。
@@ -143,7 +158,7 @@ class BlogPublisher:
             prepared.content_hash,
             prepared.hash_version,
             source_kind,
-            category_id,
+            effective_category_id,
             self._config.blog.max_posts_per_day,
             self._now(),
         )
@@ -158,12 +173,21 @@ class BlogPublisher:
 
         # 4) 只此一次 POST。`CancelledError` 继续向上传播，预留行留在 `inflight`，
         #    由下次启动的恢复降级为 `unconfirmed`（不释放额度、不当作未发送）。
-        result = await self._client.publish_blog(
-            title=prepared.title,
-            description=prepared.description,
-            content=prepared.content,
-            category_id=category_id,
-        )
+        if visibility is None:
+            result = await self._client.publish_blog(
+                title=prepared.title,
+                description=prepared.description,
+                content=prepared.content,
+                category_id=effective_category_id,
+            )
+        else:
+            result = await self._client.publish_blog(
+                title=prepared.title,
+                description=prepared.description,
+                content=prepared.content,
+                category_id=effective_category_id,
+                visibility=visibility,
+            )
         status, site_blog_id, reason = self._settle(result, post=post, source_kind=source_kind)
 
         # 5) 按分类结果终结那一行。写库失败**不**在内存里当作未发送（见 `_finalize`）。

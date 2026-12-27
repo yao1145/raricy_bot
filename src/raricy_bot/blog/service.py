@@ -109,6 +109,7 @@ class BlogService:
         clock: Any,
         sleep: Any,
         random: Any,
+        submissions: Any | None = None,
     ) -> None:
         self._config = config
         self._scope = scope
@@ -119,6 +120,10 @@ class BlogService:
         self._clock = clock
         self._sleep = sleep
         self._random = random
+        self._submissions = submissions
+        # 串行消费器单次运行的投稿上下文；仅 `_prepare` 抽中投稿时置位，`_publish` 用后即清。
+        self._run_submission_id: str | None = None
+        self._run_submission_visibility: str | None = None
 
         self._blog_tasks = tuple(config.blog.tasks)
         self._tasks_by_name = {task.name: task for task in self._blog_tasks}
@@ -143,6 +148,8 @@ class BlogService:
             return
         self._halted = False
         now = self._now()
+        if self._submissions is not None:
+            await self._submissions.recover(now)
         summary = await self._store.recover_blog_state(self._scope, now)
         if summary.unconfirmed:
             log_event(
@@ -328,6 +335,8 @@ class BlogService:
             await self._finish_run(run, RUN_SKIPPED, REASON_PROBABILITY_MISS)
             return
 
+        self._run_submission_id = None
+        self._run_submission_visibility = None
         now = self._now()
         day = utc8_day(now)
         if (
@@ -347,6 +356,17 @@ class BlogService:
 
     async def _prepare(self, run: BlogRun, task: Any, day: str) -> PreparedDraft | None:
         """取稿或现写并做一次预校验；失败即收尾并返回 None。"""
+        self._run_submission_id = None
+        self._run_submission_visibility = None
+        if getattr(task, "prefer_submissions", False) and self._submissions is not None:
+            found = await self._submissions.prepare_submission(run, task, day, self._redactor)
+            if found is not None:
+                prepared_sub, sub_row = found
+                self._run_submission_id = sub_row.id
+                self._run_submission_visibility = sub_row.visibility
+                return prepared_sub
+            # 无稿（含候选池空与无到期 retry）：继续落到原稿库或现写分支。
+
         if getattr(task, "drafts_dir", None):
             prepared = await next_file_draft(
                 task, scope=self._scope, store=self._store, redactor=self._redactor, day=day
@@ -411,7 +431,21 @@ class BlogService:
 
     async def _publish(self, run: BlogRun, task: Any, prepared: PreparedDraft) -> None:
         """投递并落运行终态；`post_id` 是两套取值域的唯一判据（§53.10）。"""
-        outcome = await self._publisher.publish(run, task, prepared)
+        sub_id = self._run_submission_id
+        if sub_id is not None:
+            outcome = await self._publisher.publish(
+                run,
+                task,
+                prepared,
+                category_id=None,
+                visibility=self._run_submission_visibility,
+            )
+        else:
+            outcome = await self._publisher.publish(run, task, prepared)
+        if sub_id is not None and self._submissions is not None:
+            await self._submissions.record_outcome(sub_id, outcome, self._now())
+        self._run_submission_id = None
+        self._run_submission_visibility = None
         if outcome.post_id is None:
             # 预留被拒或会话检查失败：这次**没有碰过投递表**，`status` 本身就是运行状态。
             status, reason = outcome.status, outcome.reason
@@ -437,6 +471,10 @@ class BlogService:
         while not self._halted:
             try:
                 await self._publisher.reconcile_once()
+                if self._submissions is not None:
+                    await self._store.sync_submission_statuses(
+                        self_user_id=self._scope.self_user_id, now=self._now()
+                    )
             except AccountChangedError:
                 self._halt("blog.account_changed", _REASON_ACCOUNT_CHANGED)
                 return

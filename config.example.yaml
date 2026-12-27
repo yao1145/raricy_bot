@@ -311,6 +311,24 @@ blog:  # UTC+8 定时自动发文；普通用户接口例外，真实站点验�
       schedule: ["20:18"]  # UTC+8 的 HH:MM 调度点列表，同任务不得重复，停机错过不补发
       category_id: 5  # 栏目整数 ID，null 为未分类；由维护者核对填写
       drafts_dir: ./drafts  # 稿库目录，相对本配置文件解析；按文件名选稿，与 prompt 互斥
+      prefer_submissions: false  # 开启投稿后设 true 可优先抽用户投稿；池空时退回本任务稿库，投稿自身栏目固定为未分类
+
+submissions:  # Logos 用户投稿 Web 子系统；凭据只走环境变量 LOGOS_OAUTH_CLIENT_ID / LOGOS_OAUTH_CLIENT_SECRET
+  enabled: false  # 总开关；开启需同时 blog.enabled=true、至少一项 prefer_submissions=true 且环境变量齐全
+
+  host: 127.0.0.1  # 监听地址；本机反代用 127.0.0.1，Docker 容器内配合 ports 映射需改为 0.0.0.0
+
+  port: 8081  # 监听端口，1–65535，不能与 ops.port 相同
+
+  public_origin: https://logos.raricy.com  # 对外访问 origin（不含路径）；回调地址固定拼 /oauth/callback，须与 OAuth 应用登记值逐字一致
+
+  storage_dir: ./data/submissions  # 投稿 .md 与解析临时目录根，相对配置文件解析；必须位于可写持久卷内（Docker 勿改到 /tmp）
+
+  session_ttl_seconds: 604800  # 本站登录会话有效期秒数（默认 7 天）；到期后需重新走 OAuth 授权
+
+  max_upload_bytes: 62914560  # 单次投稿 HTTP 请求体与单文件上限字节数（默认 60 MiB），反向代理 client_max_body_size 应不小于它
+
+  oauth_timeout_seconds: 15  # 调用站点 OAuth token / userinfo 接口的单次超时秒数
 
 stickers:  # 表情包出站规范化；模型只提供名字线索，出站 token 一律由代码生成
   enabled: false  # 总开关；关闭时完全不介入正文与提示词，条目也不读、不校验

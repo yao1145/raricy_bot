@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="same-origin">
+  <title>Logos 投稿</title>
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand-link" href="/">Logos 投稿</a>
+      <div class="topbar-actions">
+        <button id="theme-btn" class="btn-icon" type="button" aria-label="切换深浅色主题" title="切换深浅色">
+          <svg id="icon-moon" class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+          <svg id="icon-sun" class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path>
+          </svg>
+        </button>
+        <div id="user-box" class="user-box" hidden>
+          <span id="user-name" class="user-name"></span>
+          <button id="logout-btn" class="btn btn-secondary" type="button">退出</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="page-wrap">
+    <nav class="segmented main-tabs" role="tablist" aria-label="投稿功能">
+      <button id="tab-compose" class="seg-btn is-active" type="button" role="tab" aria-selected="true" aria-controls="panel-compose">投稿</button>
+      <button id="tab-mine" class="seg-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-mine">我的投稿</button>
+    </nav>
+
+    <section id="panel-compose" role="tabpanel" aria-labelledby="tab-compose">
+      <form id="compose-form" class="card form-card" novalidate>
+        <h1 class="page-title">投稿给 Logos</h1>
+        <p class="field-hint intro-hint">每晚 20:00 从候选池随机抽取一篇发布。作者权重为 log(n + 2)，稿数越多权重按对数缓慢增加。</p>
+
+        <div id="form-alert" class="alert alert-danger" role="alert" hidden></div>
+
+        <div class="field-group">
+          <div class="label-row">
+            <label class="field-label" for="title-input">标题</label>
+            <span id="title-count" class="meta-pill">0 / 30</span>
+          </div>
+          <input id="title-input" class="input-text" type="text" maxlength="30" placeholder="1 到 30 字" autocomplete="off" required>
+        </div>
+
+        <div class="field-group">
+          <span class="field-label">正文来源</span>
+          <div class="segmented seg-narrow" role="group" aria-label="正文来源">
+            <button id="input-paste-tab" class="seg-btn is-active" type="button" aria-pressed="true">粘贴正文</button>
+            <button id="input-file-tab" class="seg-btn" type="button" aria-pressed="false">上传文件</button>
+          </div>
+
+          <div id="paste-panel" class="source-panel">
+            <label class="visually-hidden" for="content-input">正文</label>
+            <textarea id="content-input" class="textarea-field" placeholder="在这里粘贴正文（支持 Markdown）。&#10;图片/音频可写 base64 data URI，会自动转存到 Logos 图床/音频床并改写为 [@...]；已是链接的保持不动。代码块与行内代码内不处理。"></textarea>
+            <p class="field-hint">内嵌 base64 媒体转存后按最终正文计算 20 万字上限。外部链接不会由服务器抓取，直接保留。</p>
+          </div>
+
+          <div id="file-panel" class="source-panel" hidden>
+            <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="选择或拖入文档文件">
+              <svg class="drop-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"></path>
+              </svg>
+              <span class="drop-title">点击选择或拖入文件</span>
+              <span class="drop-sub">支持 .md / .docx / .doc / .txt</span>
+            </div>
+            <input id="file-input" class="visually-hidden" type="file" accept=".md,.docx,.doc,.txt">
+            <div id="filepick" class="filepick" hidden>
+              <span id="file-name" class="filepick-name"></span>
+              <button id="file-clear" class="btn-icon file-clear-btn" type="button" aria-label="移除已选文件">×</button>
+            </div>
+          </div>
+
+          <ul class="rule-list">
+            <li>每篇改写后正文不超过 20 万字；每人每天最多投 5 篇（按北京时间零点重置）。</li>
+            <li>单篇图片最多 5 张（含图片链接与已有图床引用）；音频最多 3 个（超出在博客中也不会显示播放器）。</li>
+            <li>图片支持 PNG / JPEG / GIF / WebP（单张 ≤ 10 MB，BMP 自动转 PNG）；音频支持 MP3 / M4A / OGG（单个 ≤ 10 MB，不支持 WAV/FLAC）。</li>
+            <li>.docx 内的嵌入图片会自动转存；旧版 .doc 只提取纯文字（内嵌图片不提取，请另存为 .docx 后上传）。</li>
+          </ul>
+        </div>
+
+        <fieldset class="field-group fieldset-reset">
+          <legend class="field-label">署名方式（作者名写在文章摘要栏）</legend>
+          <label class="radio-row">
+            <input class="radio-native" type="radio" name="anonymous" value="0" checked>
+            <span class="radio-dot" aria-hidden="true"></span>
+            <span class="radio-copy">
+              <span class="radio-title">不匿名</span>
+              <span class="radio-desc">文章摘要显示你的用户名</span>
+            </span>
+          </label>
+          <label class="radio-row">
+            <input class="radio-native" type="radio" name="anonymous" value="1">
+            <span class="radio-dot" aria-hidden="true"></span>
+            <span class="radio-copy">
+              <span class="radio-title">匿名</span>
+              <span class="radio-desc">文章摘要写「匿名」，页面也不会向他人透露你的身份</span>
+            </span>
+          </label>
+        </fieldset>
+
+        <fieldset class="field-group fieldset-reset">
+          <legend class="field-label">创作类型</legend>
+          <div class="radio-inline">
+            <label class="radio-row radio-compact">
+              <input class="radio-native" type="radio" name="origin_kind" value="original" checked>
+              <span class="radio-dot" aria-hidden="true"></span>
+              <span class="radio-title">自创</span>
+            </label>
+            <label class="radio-row radio-compact">
+              <input class="radio-native" type="radio" name="origin_kind" value="repost">
+              <span class="radio-dot" aria-hidden="true"></span>
+              <span class="radio-title">转载</span>
+            </label>
+          </div>
+          <p class="field-hint">转载请在正文内自行注明原作者与出处。</p>
+        </fieldset>
+
+        <div class="field-group">
+          <span id="category-label" class="field-label">类别</span>
+          <div id="category-dropdown" class="dropdown">
+            <button id="category-trigger" class="dropdown-trigger" type="button" aria-haspopup="listbox" aria-expanded="false" aria-labelledby="category-label category-trigger">
+              <span id="category-value" class="dropdown-value">治愈</span>
+              <svg class="icon chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m6 9 6 6 6-6"></path>
+              </svg>
+            </button>
+            <div id="category-menu" class="dropdown-menu" role="listbox" aria-labelledby="category-label" tabindex="-1" hidden></div>
+          </div>
+        </div>
+
+        <fieldset class="field-group fieldset-reset">
+          <legend class="field-label">文章可见性</legend>
+          <label class="radio-row">
+            <input class="radio-native" type="radio" name="visibility" value="link" checked>
+            <span class="radio-dot" aria-hidden="true"></span>
+            <span class="radio-copy">
+              <span class="radio-title">凭链接可读</span>
+              <span class="radio-desc">拿到链接的人（含未登录访客）都能读；不进公开广场，不被搜索引擎收录</span>
+            </span>
+          </label>
+          <label class="radio-row">
+            <input class="radio-native" type="radio" name="visibility" value="internal">
+            <span class="radio-dot" aria-hidden="true"></span>
+            <span class="radio-copy">
+              <span class="radio-title">仅站内核心成员（internal）</span>
+              <span class="radio-desc">仅 raricy core+ 用户可读；如果你不是 core+，自己也打不开这篇文章</span>
+            </span>
+          </label>
+          <label class="radio-row">
+            <input class="radio-native" type="radio" name="visibility" value="public">
+            <span class="radio-dot" aria-hidden="true"></span>
+            <span class="radio-copy">
+              <span class="radio-title">完全公开（public）</span>
+              <span class="radio-desc">任何人可读，进入公开列表并允许搜索引擎索引；公开抓取不可逆</span>
+            </span>
+          </label>
+        </fieldset>
+
+        <div class="form-footer">
+          <span id="quota-pill" class="meta-pill">今日已投 0 / 5 篇</span>
+          <button id="submit-btn" class="btn btn-primary-solid btn-lg submit-btn" type="submit" aria-busy="false">
+            <span id="submit-spinner" class="btn-spinner" aria-hidden="true" hidden></span>
+            <span id="submit-label">提交投稿</span>
+          </button>
+        </div>
+      </form>
+    </section>
+
+    <section id="panel-mine" role="tabpanel" aria-labelledby="tab-mine" hidden>
+      <div class="mine-head">
+        <h2 class="section-title">我的投稿</h2>
+        <span id="mine-count" class="meta-pill">共 0 篇</span>
+      </div>
+      <div id="mine-loading" class="loading-box" role="status" aria-label="加载中" hidden>
+        <span class="loader-ring" aria-hidden="true"></span>
+      </div>
+      <div id="mine-empty" class="card empty-state" hidden>
+        <div class="empty-icon" aria-hidden="true">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+            <path d="M14 2v6h6M16 13H8M16 17H8M10 9H8"></path>
+          </svg>
+        </div>
+        <p class="empty-text">你还没有投稿记录</p>
+        <button id="empty-go" class="btn btn-primary" type="button">去投稿</button>
+      </div>
+      <div id="mine-list" class="mine-list"></div>
+      <div id="mine-pager" class="pager" hidden>
+        <button id="page-prev" class="btn btn-tab" type="button">上一页</button>
+        <span id="page-info" class="meta-pill"></span>
+        <button id="page-next" class="btn btn-tab" type="button">下一页</button>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast-root" class="toast-root" aria-live="polite" aria-atomic="false"></div>
+</body>
+</html>

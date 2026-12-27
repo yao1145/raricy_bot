@@ -67,6 +67,14 @@ class BlogServiceLike(Protocol):
     async def stop(self) -> None: ...
 
 
+class SubmissionServiceLike(Protocol):
+    """App 用到的投稿 Web 子域视图（纯标准库 Protocol，Light 闭包安全）。"""
+
+    async def start(self) -> None: ...
+
+    async def stop(self) -> None: ...
+
+
 class NoToolRegistry:
     """无工具注册表：任何 feature 都不可用，与 MCP 关闭时的真实注册表同形。"""
 

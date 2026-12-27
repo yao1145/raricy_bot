@@ -52,6 +52,7 @@ a = Analysis(
         "mcp",
         "raricy_bot.mcp",
         "raricy_bot.blog",
+        "raricy_bot.submissions",
         "numpy",
         "scipy",
         "pandas",

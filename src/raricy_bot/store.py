@@ -4,8 +4,9 @@
 定时发文的调度与投递元数据。
 **不保存**消息正文、模型输入输出、Cookie、密码或 API Key（§19.1 红线）。
 
-定时发文是本条红线唯一的例外，且例外边界写死在 D-107：只允许落**脱敏后的待发布标题**
-与内容指纹，正文与描述（以及模型请求/响应体）仍然一个字都不落。
+定时发文与投稿元数据是落库边界的例外，分别写死在 D-107 与 D-172：只允许落**脱敏后的
+待发布标题**、内容指纹与调度/投稿状态元数据，正文与描述（以及模型请求/响应体）仍然一个字
+都不落。用户投稿改写后的正文按用户明确要求保存在磁盘 `.md` 文件中，不入 SQLite。
 
 实现方式：单条 `sqlite3` 连接（`check_same_thread=False`），具体语句在
 `asyncio.to_thread` 里执行，避免阻塞事件循环；串行化用一把**线程锁**，由真正在用
@@ -27,6 +28,7 @@ from pathlib import Path
 from typing import TypeVar
 
 from .blog_records import (
+    HASH_VERSION,
     MAX_POST_ATTEMPTS,
     MAX_RECONCILE_ATTEMPTS,
     POST_HOLDING_STATUSES,
@@ -38,6 +40,7 @@ from .blog_records import (
     REASON_MISFIRE,
     REASON_NOT_RETRYABLE,
     REASON_RESERVED,
+    RUN_FAILED,
     RUN_INTERRUPTED,
     RUN_QUEUED,
     RUN_RUNNING,
@@ -61,6 +64,24 @@ from .blog_records import (
 )
 from .config import StorageConfig
 from .images.models import RETENTION_SECONDS as IMAGE_RETENTION_SECONDS
+from .submission_records import (
+    DAILY_SUBMISSION_LIMIT,
+    SUB_DUPLICATE_BLOCKING_STATUSES,
+    SUB_FAILED,
+    SUB_PUBLISHED,
+    SUB_QUEUED,
+    SUB_REASON_CREATED,
+    SUB_REASON_DAILY_LIMIT,
+    SUB_REASON_DUPLICATE_CONTENT,
+    SUB_RETRY_WAIT,
+    SUB_SELECTED,
+    SUB_UNCONFIRMED,
+    DrawCandidate,
+    SubmissionCreateResult,
+    SubmissionRow,
+    SubmissionSession,
+    weighted_pick,
+)
 
 _T = TypeVar("_T")
 
@@ -557,6 +578,65 @@ _SCHEMA: tuple[str, ...] = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_blog_runs_pending"
     " ON blog_runs (site_base_url, self_user_id, status, scheduled_at, task_order)",
+    # Logos 用户投稿（INTERFACES §64、D-172）：只存元数据与状态，正文在磁盘 .md 文件里。
+    # 与会话/OAuth state 表一样追加式建表，不挂 _prune()；过期清理由专用查询完成。
+    """
+    CREATE TABLE IF NOT EXISTS submissions (
+        id            TEXT PRIMARY KEY,
+        author_sub    TEXT NOT NULL,
+        author_name   TEXT NOT NULL,
+        anonymous     INTEGER NOT NULL CHECK (anonymous IN (0, 1)),
+        origin_kind   TEXT NOT NULL CHECK (origin_kind IN ('original', 'repost')),
+        category      TEXT NOT NULL CHECK (category IN ('治愈', '搞笑', '扎心', '励志', '哲思')),
+        visibility    TEXT NOT NULL CHECK (visibility IN ('internal', 'link', 'public')),
+        title         TEXT NOT NULL,
+        file_name     TEXT NOT NULL,
+        content_hash  TEXT NOT NULL,
+        hash_version  INTEGER NOT NULL DEFAULT 1 CHECK (hash_version = 1),
+        day           TEXT NOT NULL,
+        status        TEXT NOT NULL CHECK (status IN
+                        ('queued', 'selected', 'published', 'unconfirmed',
+                         'retry_wait', 'rejected', 'abandoned', 'failed')),
+        site_blog_id  TEXT,
+        reason        TEXT,
+        created_at    REAL NOT NULL,
+        updated_at    REAL NOT NULL,
+        drawn_at      REAL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_submissions_status ON submissions(status)",
+    "CREATE INDEX IF NOT EXISTS idx_submissions_author_day ON submissions(author_sub, day)",
+    "CREATE INDEX IF NOT EXISTS idx_submissions_hash ON submissions(content_hash)",
+    """
+    CREATE TABLE IF NOT EXISTS submission_media (
+        kind       TEXT NOT NULL CHECK (kind IN ('image', 'audio')),
+        sha256     TEXT NOT NULL,
+        site_id    TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        PRIMARY KEY (kind, sha256)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS submission_sessions (
+        token_hash TEXT PRIMARY KEY,
+        user_sub   TEXT NOT NULL,
+        username   TEXT NOT NULL,
+        avatar_url TEXT,
+        created_at REAL NOT NULL,
+        expires_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_submission_sessions_expires"
+    " ON submission_sessions(expires_at)",
+    """
+    CREATE TABLE IF NOT EXISTS submission_oauth_states (
+        state_hash TEXT PRIMARY KEY,
+        next_path  TEXT NOT NULL,
+        expires_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_submission_oauth_states_expires"
+    " ON submission_oauth_states(expires_at)",
     # 图像账本（设计 §4–§6）：只记元数据。描述、图片字节、Base64、参考图 URL
     # 一律不落库。旧库打开后自动补建这两张表，旧数据不动。
     """
@@ -653,6 +733,43 @@ def _row_to_blog_post(row: tuple[object, ...]) -> BlogPost:
 def _row_to_blog_run(row: tuple[object, ...]) -> BlogRun:
     """把 `_BLOG_RUN_COLUMNS` 的一行解包成 DTO。"""
     return BlogRun(*row)  # type: ignore[arg-type]
+
+
+_SUBMISSION_COLUMN_NAMES: tuple[str, ...] = (
+    "id", "author_sub", "author_name", "anonymous", "origin_kind", "category",
+    "visibility", "title", "file_name", "content_hash", "hash_version", "day",
+    "status", "site_blog_id", "reason", "created_at", "updated_at", "drawn_at",
+)
+_SUBMISSION_COLUMNS: str = ", ".join(_SUBMISSION_COLUMN_NAMES)
+_SUBMISSION_JOIN_COLUMNS: str = ", ".join(f"s.{c}" for c in _SUBMISSION_COLUMN_NAMES)
+_SESSION_COLUMNS: str = "token_hash, user_sub, username, avatar_url, created_at, expires_at"
+
+# blog_posts 投递状态到 submissions 展示状态的映射；inflight 尚未落定的 POST 归到 unconfirmed。
+_SUB_FROM_POST_STATUS: dict[str, str] = {
+    STATUS_INFLIGHT: SUB_UNCONFIRMED,
+    STATUS_PUBLISHED: SUB_PUBLISHED,
+    STATUS_UNCONFIRMED: SUB_UNCONFIRMED,
+    STATUS_RETRY_WAIT: SUB_RETRY_WAIT,
+    STATUS_REJECTED: "rejected",
+    STATUS_ABANDONED: "abandoned",
+}
+
+
+def _row_to_submission(row: tuple[object, ...]) -> SubmissionRow:
+    values = list(row)
+    values[3] = bool(values[3])
+    return SubmissionRow(*values)  # type: ignore[arg-type]
+
+
+def _row_to_submission_session(row: tuple[object, ...]) -> SubmissionSession:
+    return SubmissionSession(*row)  # type: ignore[arg-type]
+
+
+def _select_submission_by_id(conn: sqlite3.Connection, submission_id: str) -> SubmissionRow | None:
+    row = conn.execute(
+        f"SELECT {_SUBMISSION_COLUMNS} FROM submissions WHERE id = ?", (submission_id,)
+    ).fetchone()
+    return None if row is None else _row_to_submission(row)
 
 
 def _blog_budget_used(conn: sqlite3.Connection, scope: BlogScope, day: str) -> int:
@@ -2876,6 +2993,386 @@ class Store:
             return _row_to_blog_post(row)
 
         return await self._execute(operation)
+
+    # --- Logos 用户投稿（INTERFACES §64、D-171–D-173）-------------------------
+
+    async def count_submissions_for_day(self, author_sub: str, day: str) -> int:
+        """某 OAuth 用户在 UTC+8 当天已成功入库的投稿篇数（上限 5）。"""
+        def operation(conn: sqlite3.Connection) -> int:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM submissions WHERE author_sub = ? AND day = ?",
+                (author_sub, day),
+            ).fetchone()
+            return int(row[0]) if row is not None else 0
+
+        return await self._execute(operation)
+
+    async def create_submission(
+        self,
+        *,
+        self_user_id: str,
+        row_id: str,
+        author_sub: str,
+        author_name: str,
+        anonymous: bool,
+        origin_kind: str,
+        category: str,
+        visibility: str,
+        title: str,
+        file_name: str,
+        content_hash: str,
+        day: str,
+        now: float,
+    ) -> SubmissionCreateResult:
+        """在单个串行事务里复查每日 5 篇与重复指纹，再插入 `queued` 投稿行。"""
+        blocking = tuple(sorted(SUB_DUPLICATE_BLOCKING_STATUSES))
+        placeholders = ",".join("?" for _ in blocking)
+
+        def operation(conn: sqlite3.Connection) -> SubmissionCreateResult:
+            used = conn.execute(
+                "SELECT COUNT(*) FROM submissions WHERE author_sub = ? AND day = ?",
+                (author_sub, day),
+            ).fetchone()
+            if used is not None and int(used[0]) >= DAILY_SUBMISSION_LIMIT:
+                return SubmissionCreateResult(False, SUB_REASON_DAILY_LIMIT)
+
+            dup_local = conn.execute(
+                f"SELECT 1 FROM submissions WHERE content_hash = ?"
+                f" AND status IN ({placeholders}) LIMIT 1",
+                (content_hash, *blocking),
+            ).fetchone()
+            if dup_local is not None:
+                return SubmissionCreateResult(False, SUB_REASON_DUPLICATE_CONTENT)
+
+            dup_post = conn.execute(
+                "SELECT 1 FROM blog_posts WHERE self_user_id = ? AND content_hash = ? LIMIT 1",
+                (self_user_id, content_hash),
+            ).fetchone()
+            if dup_post is not None:
+                return SubmissionCreateResult(False, SUB_REASON_DUPLICATE_CONTENT)
+
+            conn.execute(
+                "INSERT INTO submissions (id, author_sub, author_name, anonymous, origin_kind,"
+                " category, visibility, title, file_name, content_hash, hash_version, day, status,"
+                " site_blog_id, reason, created_at, updated_at, drawn_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, NULL)",
+                (
+                    row_id, author_sub, author_name, 1 if anonymous else 0, origin_kind,
+                    category, visibility, title, file_name, content_hash, HASH_VERSION, day,
+                    SUB_QUEUED, now, now,
+                ),
+            )
+            conn.commit()
+            created = _select_submission_by_id(conn, row_id)
+            if created is None:
+                raise RuntimeError("submissions 插入成功却读不回这一行")
+            return SubmissionCreateResult(True, SUB_REASON_CREATED, created)
+
+        return await self._execute(operation)
+
+    async def draw_submission(
+        self, *, now: float, uniform: Callable[[], float]
+    ) -> SubmissionRow | None:
+        """在单个事务里按作者权重抽一篇候选稿并原子改成 `selected`（移出候选池）。
+
+        不改、不删磁盘 `.md` 文件；只翻转数据库状态，保证不会再被后续抽稿选中或计入 `n`。
+        """
+        def operation(conn: sqlite3.Connection) -> SubmissionRow | None:
+            rows = conn.execute(
+                f"SELECT {_SUBMISSION_COLUMNS} FROM submissions"
+                " WHERE status = ? ORDER BY created_at ASC, id ASC",
+                (SUB_QUEUED,),
+            ).fetchall()
+            if not rows:
+                return None
+            candidates = [
+                DrawCandidate(id=str(r[0]), author_sub=str(r[1]), created_at=float(r[15]))
+                for r in rows
+            ]
+            chosen_id = weighted_pick(candidates, uniform)
+            cursor = conn.execute(
+                "UPDATE submissions SET status = ?, drawn_at = ?, updated_at = ?"
+                " WHERE id = ? AND status = ?",
+                (SUB_SELECTED, now, now, chosen_id, SUB_QUEUED),
+            )
+            if cursor.rowcount != 1:
+                conn.rollback()
+                raise RuntimeError("submissions 抽中行的状态翻转失败")
+            conn.commit()
+            return _select_submission_by_id(conn, chosen_id)
+
+        return await self._execute(operation)
+
+    async def get_due_retry_submission(
+        self, *, self_user_id: str, task_name: str, day: str
+    ) -> SubmissionRow | None:
+        """查一篇已到重试日且未超 3 次上限的投稿（与 `blog_posts` 状态对齐）。"""
+        def operation(conn: sqlite3.Connection) -> SubmissionRow | None:
+            row = conn.execute(
+                f"SELECT {_SUBMISSION_JOIN_COLUMNS} FROM submissions s"
+                " JOIN blog_posts p ON p.self_user_id = ? AND p.content_hash = s.content_hash"
+                " WHERE s.status = ? AND p.status = ? AND p.task_name = ?"
+                " AND p.category_id IS NULL AND p.retry_after_day IS NOT NULL"
+                " AND p.retry_after_day <= ? AND p.attempts < ?"
+                " ORDER BY s.drawn_at ASC, s.id ASC LIMIT 1",
+                (
+                    self_user_id, SUB_RETRY_WAIT, STATUS_RETRY_WAIT, task_name,
+                    day, MAX_POST_ATTEMPTS,
+                ),
+            ).fetchone()
+            return None if row is None else _row_to_submission(row)
+
+        return await self._execute(operation)
+
+    async def mark_submission_failed(
+        self, submission_id: str, reason: str, now: float
+    ) -> None:
+        """把 `selected` 或 `retry_wait` 投稿标为 `failed`（例如磁盘 `.md` 损坏）。"""
+        def operation(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "UPDATE submissions SET status = ?, reason = ?, updated_at = ?"
+                " WHERE id = ? AND status IN (?, ?)",
+                (SUB_FAILED, reason, now, submission_id, SUB_SELECTED, SUB_RETRY_WAIT),
+            )
+            conn.commit()
+
+        await self._execute(operation)
+
+    async def record_submission_outcome(
+        self,
+        submission_id: str,
+        *,
+        self_user_id: str,
+        post_id: int | None,
+        run_status: str,
+        reason: str,
+        now: float,
+    ) -> None:
+        """按 `BlogPublisher` 结果回写已抽出投稿的状态。
+
+        `post_id is None` 且 `run_status == RUN_FAILED` 表示 POST 前 `ensure_session` 失败、
+        从未建投递行也从未发出 POST：安全退回 `queued`。`post_id` 非空时以 `blog_posts`
+        行的真实投递状态与 `site_blog_id` 为准。
+        """
+        def operation(conn: sqlite3.Connection) -> None:
+            current = _select_submission_by_id(conn, submission_id)
+            if current is None:
+                raise KeyError("投稿记录不存在")
+
+            if post_id is None:
+                if run_status == RUN_FAILED:
+                    conn.execute(
+                        "UPDATE submissions SET status = ?, drawn_at = NULL, reason = NULL,"
+                        " updated_at = ? WHERE id = ?",
+                        (SUB_QUEUED, now, submission_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE submissions SET status = ?, reason = ?, updated_at = ?"
+                        " WHERE id = ?",
+                        (SUB_FAILED, reason, now, submission_id),
+                    )
+                conn.commit()
+                return
+
+            post_row = conn.execute(
+                f"SELECT {_BLOG_POST_COLUMNS} FROM blog_posts WHERE id = ? AND self_user_id = ?",
+                (post_id, self_user_id),
+            ).fetchone()
+            if post_row is None:
+                conn.execute(
+                    "UPDATE submissions SET status = ?, reason = ?, updated_at = ? WHERE id = ?",
+                    (SUB_FAILED, reason, now, submission_id),
+                )
+            else:
+                post = _row_to_blog_post(post_row)
+                mapped = _SUB_FROM_POST_STATUS.get(post.status, SUB_UNCONFIRMED)
+                conn.execute(
+                    "UPDATE submissions SET status = ?, site_blog_id = ?, reason = ?,"
+                    " updated_at = ? WHERE id = ?",
+                    (mapped, post.site_blog_id, post.reason or reason, now, submission_id),
+                )
+            conn.commit()
+
+        await self._execute(operation)
+
+    async def sync_submission_statuses(self, *, self_user_id: str, now: float) -> int:
+        """把已有投递行的非终态投稿同步到 `blog_posts` 最新状态；返回更新条数。
+
+        只更新在 `blog_posts` 里**已经有对应行**的记录：仍在 `selected` 但还没建投递行的
+        可能正处本进程 `_publish` 的在途窗口，这里绝不动它。
+        """
+        def operation(conn: sqlite3.Connection) -> int:
+            rows = conn.execute(
+                "SELECT s.id, p.status, p.site_blog_id, p.reason FROM submissions s"
+                " JOIN blog_posts p ON p.self_user_id = ? AND p.content_hash = s.content_hash"
+                " WHERE s.status IN (?, ?, ?)",
+                (self_user_id, SUB_SELECTED, SUB_UNCONFIRMED, SUB_RETRY_WAIT),
+            ).fetchall()
+            changed = 0
+            for sub_id, post_status, site_blog_id, post_reason in rows:
+                mapped = _SUB_FROM_POST_STATUS.get(str(post_status), SUB_UNCONFIRMED)
+                conn.execute(
+                    "UPDATE submissions SET status = ?, site_blog_id = ?, reason = ?,"
+                    " updated_at = ? WHERE id = ?",
+                    (mapped, site_blog_id, post_reason, now, sub_id),
+                )
+                changed += 1
+            conn.commit()
+            return changed
+
+        return await self._execute(operation)
+
+    async def recover_submission_state(self, *, self_user_id: str, now: float) -> int:
+        """启动恢复：处理上一进程留下的 `selected` 行（此时本进程尚未抽任何稿）。
+
+        有投递行的对齐投递状态；连投递行都没有的说明还没走到预留/POST，标 `failed` 并记
+        `interrupted`，不自动塞回候选池（D-173）。
+        """
+        def operation(conn: sqlite3.Connection) -> int:
+            rows = conn.execute(
+                "SELECT s.id, s.content_hash FROM submissions s WHERE s.status = ?",
+                (SUB_SELECTED,),
+            ).fetchall()
+            for sub_id, content_hash in rows:
+                post_row = conn.execute(
+                    f"SELECT {_BLOG_POST_COLUMNS} FROM blog_posts"
+                    " WHERE self_user_id = ? AND content_hash = ?",
+                    (self_user_id, content_hash),
+                ).fetchone()
+                if post_row is None:
+                    conn.execute(
+                        "UPDATE submissions SET status = ?, reason = ?, updated_at = ? WHERE id = ?",
+                        (SUB_FAILED, REASON_INTERRUPTED, now, sub_id),
+                    )
+                else:
+                    post = _row_to_blog_post(post_row)
+                    mapped = _SUB_FROM_POST_STATUS.get(post.status, SUB_UNCONFIRMED)
+                    conn.execute(
+                        "UPDATE submissions SET status = ?, site_blog_id = ?, reason = ?,"
+                        " updated_at = ? WHERE id = ?",
+                        (mapped, post.site_blog_id, post.reason, now, sub_id),
+                    )
+            conn.commit()
+            return len(rows)
+
+        return await self._execute(operation)
+
+    async def list_user_submissions(
+        self, author_sub: str, *, page: int, per_page: int = 20
+    ) -> tuple[list[SubmissionRow], int]:
+        """只列某用户自己的投稿（新到旧），返回 `(rows, total)` 供分页。"""
+        safe_page = max(int(page), 1)
+        safe_per_page = min(max(int(per_page), 1), 50)
+        offset = (safe_page - 1) * safe_per_page
+
+        def operation(conn: sqlite3.Connection) -> tuple[list[SubmissionRow], int]:
+            total_row = conn.execute(
+                "SELECT COUNT(*) FROM submissions WHERE author_sub = ?", (author_sub,)
+            ).fetchone()
+            total = int(total_row[0]) if total_row is not None else 0
+            rows = conn.execute(
+                f"SELECT {_SUBMISSION_COLUMNS} FROM submissions WHERE author_sub = ?"
+                " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+                (author_sub, safe_per_page, offset),
+            ).fetchall()
+            return [_row_to_submission(r) for r in rows], total
+
+        return await self._execute(operation)
+
+    async def get_media_cache(self, kind: str, sha256: str) -> str | None:
+        """按 `(kind, sha256)` 查已上传媒体在站方图床/音频床的 10 位 ID。"""
+        def operation(conn: sqlite3.Connection) -> str | None:
+            row = conn.execute(
+                "SELECT site_id FROM submission_media WHERE kind = ? AND sha256 = ?",
+                (kind, sha256),
+            ).fetchone()
+            return None if row is None else str(row[0])
+
+        return await self._execute(operation)
+
+    async def put_media_cache(
+        self, kind: str, sha256: str, site_id: str, now: float
+    ) -> None:
+        """记录媒体哈希到床 ID 的映射（`INSERT OR IGNORE`，只记元数据不记字节）。"""
+        def operation(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "INSERT OR IGNORE INTO submission_media (kind, sha256, site_id, created_at)"
+                " VALUES (?, ?, ?, ?)",
+                (kind, sha256, site_id, now),
+            )
+            conn.commit()
+
+        await self._execute(operation)
+
+    async def create_oauth_state(
+        self, state_hash: str, next_path: str, expires_at: float, now: float
+    ) -> None:
+        """写入一次性 OAuth state 哈希，并顺手清理已过期的 state 与会话行。"""
+        def operation(conn: sqlite3.Connection) -> None:
+            conn.execute("DELETE FROM submission_oauth_states WHERE expires_at <= ?", (now,))
+            conn.execute("DELETE FROM submission_sessions WHERE expires_at <= ?", (now,))
+            conn.execute(
+                "INSERT INTO submission_oauth_states (state_hash, next_path, expires_at)"
+                " VALUES (?, ?, ?)",
+                (state_hash, next_path, expires_at),
+            )
+            conn.commit()
+
+        await self._execute(operation)
+
+    async def consume_oauth_state(self, state_hash: str, now: float) -> str | None:
+        """原子消费一次性 state（在 `_conn_lock` 内完成查删与提交）；成功返回 `next_path`。"""
+        def operation(conn: sqlite3.Connection) -> str | None:
+            row = conn.execute(
+                "SELECT next_path FROM submission_oauth_states"
+                " WHERE state_hash = ? AND expires_at > ?",
+                (state_hash, now),
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                "DELETE FROM submission_oauth_states WHERE state_hash = ?", (state_hash,)
+            )
+            conn.commit()
+            return str(row[0])
+
+        return await self._execute(operation)
+
+    async def create_session(self, record: SubmissionSession) -> None:
+        def operation(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "INSERT INTO submission_sessions"
+                " (token_hash, user_sub, username, avatar_url, created_at, expires_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    record.token_hash, record.user_sub, record.username,
+                    record.avatar_url, record.created_at, record.expires_at,
+                ),
+            )
+            conn.commit()
+
+        await self._execute(operation)
+
+    async def get_session(self, token_hash: str, now: float) -> SubmissionSession | None:
+        def operation(conn: sqlite3.Connection) -> SubmissionSession | None:
+            row = conn.execute(
+                f"SELECT {_SESSION_COLUMNS} FROM submission_sessions"
+                " WHERE token_hash = ? AND expires_at > ?",
+                (token_hash, now),
+            ).fetchone()
+            return None if row is None else _row_to_submission_session(row)
+
+        return await self._execute(operation)
+
+    async def delete_session(self, token_hash: str) -> None:
+        def operation(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "DELETE FROM submission_sessions WHERE token_hash = ?", (token_hash,)
+            )
+            conn.commit()
+
+        await self._execute(operation)
 
     # --- 图像账本（设计 §4–§6，B 所有）---------------------------------------
 

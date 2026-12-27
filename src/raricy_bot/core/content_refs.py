@@ -165,6 +165,11 @@ def _protected_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
+def protected_code_spans(text: str) -> list[tuple[int, int]]:
+    """公开包装：返回栅栏代码块与行内代码的保护区间，供投稿媒体改写跳过代码区。"""
+    return _protected_spans(text)
+
+
 def find_refs(text: str) -> list[ContentRef]:
     """按出现顺序找出文本里所有**要处理**的引用，代码里的不算。"""
     protected = _protected_spans(text)

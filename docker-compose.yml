@@ -34,6 +34,10 @@ services:
       RARICY_USERNAME: ${RARICY_USERNAME}
       RARICY_PASSWORD: ${RARICY_PASSWORD}
       LLM_API_KEY: ${LLM_API_KEY}
+      # Logos 用户投稿 OAuth 凭据（仅 submissions.enabled=true 时必需；留空不影响其它功能）。
+      # 回调地址必须与站点 OAuth 应用登记的 https://logos.raricy.com/oauth/callback 精确一致。
+      LOGOS_OAUTH_CLIENT_ID: ${LOGOS_OAUTH_CLIENT_ID:-}
+      LOGOS_OAUTH_CLIENT_SECRET: ${LOGOS_OAUTH_CLIENT_SECRET:-}
       # 图像接口独立凭据；关闭图像功能时允许为空。
       IMAGE_API_KEY: ${IMAGE_API_KEY:-}
       # 只透传给容器，由配置中的 env_from 再交给 Exa MCP 子进程；不写入 YAML。
@@ -86,6 +90,13 @@ services:
     # 运维端口只对容器网络暴露，不发布到宿主（D-10）。
     expose:
       - "8080"
+    # 投稿 Web 端口只在宿主回环发布，交给本机 Nginx/Caddy 终结 HTTPS 后反代（D-171）；
+    # 不直接对公网开放明文端口。需配合 config.yaml 中 submissions.host: 0.0.0.0、port: 8081。
+    # 未启用投稿时进程不监听 8081，此映射处于空闲状态、无服务响应，不影响其它功能。
+    ports:
+      # 若宿主 8081 已被其它服务占用（rocky2-ts 线上宿主 8081 被 Caddy file-server 占用），
+      # 在 docker-compose.override.yml 覆盖为其它回环端口（线上用 127.0.0.1:18081:8081）并同步反代上游。
+      - "127.0.0.1:8081:8081"
     healthcheck:
       # 用 /livez 而非 /readyz：站点临时故障不应触发容器重启风暴。
       # 不变量：下面的 URL 硬编码 8080，与 Dockerfile 的 HEALTHCHECK 及默认

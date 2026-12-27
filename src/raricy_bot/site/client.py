@@ -63,6 +63,7 @@ from .models import (
     ChatUserSummary,
     Clipboard,
     ImageQuota,
+    SiteAudio,
     SiteImage,
     Vote,
     _parse_author,
@@ -92,6 +93,7 @@ _CHAT_USERS_PATH: str = "/api/chat/users"
 _CLIPBOARD_PREFIX: str = "/api/clipboard"
 _VOTES_PREFIX: str = "/api/votes"
 _IMAGES_PREFIX: str = "/api/images"
+_AUDIO_PREFIX: str = "/api/audio"
 _GENERATIONS_PREFIX: str = "/api/chat/generations"
 # 生成任务 id 与服务端稳定标识（状态/错误码）的形态上限；只用于拼路径与过滤回显。
 _GENERATION_ID_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
@@ -701,6 +703,81 @@ class SiteClient:
             await self._relogin()
             response, payload = await self._request_comment_envelope("DELETE", path)
         self._raise_for_image_envelope(response, payload)
+
+    async def upload_audio(
+        self, data: bytes, mime_type: str, filename: str
+    ) -> SiteAudio:
+        """单文件上传一条音频到音频床（`audio-bot.md` §3，D-171）。
+
+        契约要点：只收一个 `file` 字段、一次一个文件、无压缩参数；响应 `code == 200`
+        时 `id` 在顶层且必须是 10 位字母数字，否则属于**结果不确定**（`SiteError.status == 0`），
+        绝不自动重投。401 在保存前发生，允许重登一次后重发一次；429 与 4xx 是落盘前确定拒绝。
+        不设置 `Origin` / `Referer`，异常文案不回显响应正文。
+        """
+        if not isinstance(data, bytes):
+            raise ValueError("上传音频字节必须是 bytes")
+        files = {"file": (filename, data, mime_type)}
+        status, payload = await self._post_multipart(_AUDIO_PREFIX, files)
+        if self._payload_unauthorized(status, payload):
+            await self._relogin()
+            status, payload = await self._post_multipart(_AUDIO_PREFIX, files)
+        return self._parse_audio_upload(
+            status, payload, filename=filename, mime_type=mime_type, data=data
+        )
+
+    def _parse_audio_upload(
+        self,
+        status: int,
+        payload: Mapping[str, Any] | None,
+        *,
+        filename: str,
+        mime_type: str,
+        data: bytes,
+    ) -> SiteAudio:
+        """按 audio-bot.md §3 判定单文件上传结果；不确定形状一律映射 `status == 0`。"""
+        if payload is None:
+            if 400 <= status < 500:
+                raise self._error(status, f"http={status}")
+            raise self._error(0, "unconfirmed audio upload")
+        code = payload["code"]
+        if code == 200:
+            try:
+                audio_id = _content_id(payload.get("id"), IMAGE_ID_LEN, kind="audio")
+            except ValueError as exc:
+                raise self._error(0, "unconfirmed audio upload") from exc
+            url = payload.get("url")
+            if not isinstance(url, str) or not url:
+                url = f"{_AUDIO_PREFIX}/{audio_id}/raw"
+            return SiteAudio(
+                id=audio_id,
+                filename=filename,
+                file_size=len(data),
+                mime_type=mime_type,
+                url=url,
+            )
+        if code >= 500:
+            raise self._error(0, f"code={code}")
+        raise self._error(code, f"code={code} http={status}")
+
+    async def audio_quota(self) -> ImageQuota:
+        """读取当前账号的音频床配额（`audio-bot.md` §5）；单位换算为字节。"""
+        path = f"{_AUDIO_PREFIX}/quota"
+        response, payload = await self._request_comment_envelope("GET", path)
+        if payload["code"] == 401:
+            await self._relogin()
+            response, payload = await self._request_comment_envelope("GET", path)
+        code = payload["code"]
+        if code != 200:
+            raise self._error(code, f"code={code} http={int(response.status_code)}")
+        quota = payload.get("quota")
+        if not isinstance(quota, Mapping):
+            raise self._error(200, "malformed audio quota")
+        used = _mb_to_bytes(quota.get("used_mb"))
+        limit = _mb_to_bytes(quota.get("limit_mb"))
+        remaining = _mb_to_bytes(quota.get("remaining_mb"))
+        if used is None or limit is None or remaining is None:
+            raise self._error(200, "malformed audio quota")
+        return ImageQuota(used_bytes=used, limit_bytes=limit, remaining_bytes=remaining)
 
     async def _post_multipart(
         self, path: str, files: Mapping[str, tuple[str, bytes, str]],

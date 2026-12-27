@@ -27,6 +27,7 @@ from .capabilities import (
     SHAPE_SINGLE,
     SOURCE_MCP,
 )
+from .submission_records import DEFAULT_MAX_UPLOAD_BYTES
 
 # 默认配置文件路径；可被环境变量 BOT_CONFIG_PATH 覆盖。
 DEFAULT_CONFIG_PATH: str = "./config.yaml"
@@ -50,6 +51,9 @@ LLM_API_KEY_ENV: str = "LLM_API_KEY"
 # 刻意**不回退**到 LLM_API_KEY：两套凭据属于不同供应商与账单，串用会让
 # 「图像功能总开关」变成「把文本密钥顺手发出去」的开关。
 IMAGE_API_KEY_ENV: str = "IMAGE_API_KEY"
+# Logos 用户投稿 OAuth 应用凭据环境变量名（INTERFACES §64、D-171）。
+OAUTH_CLIENT_ID_ENV: str = "LOGOS_OAUTH_CLIENT_ID"
+OAUTH_CLIENT_SECRET_ENV: str = "LOGOS_OAUTH_CLIENT_SECRET"
 
 # 独立图像服务的默认地址（设计 §3）；兼容网关地址必须由部署配置显式覆盖。
 DEFAULT_IMAGE_BASE_URL: str = "https://api.openai.com/v1"
@@ -405,6 +409,8 @@ class BlogTaskConfig:
     probability: float | None = None
     prompt: str | None = None
     drafts_dir: str | None = None
+    # 为 true 时该任务到点先尝试抽用户投稿；无稿时退回任务自身的 drafts_dir / prompt（D-173）。
+    prefer_submissions: bool = False
 
 
 @dataclass(frozen=True)
@@ -414,6 +420,40 @@ class BlogConfig:
     enabled: bool = False
     max_posts_per_day: int = 2
     tasks: tuple[BlogTaskConfig, ...] = ()
+
+
+@dataclass(frozen=True)
+class SubmissionConfig:
+    """Logos 用户投稿 Web 子系统配置（INTERFACES §64）；默认关闭。
+
+    OAuth 凭据只来自环境变量，绝不写入 YAML；`storage_dir` 已按配置文件所在目录解析。
+    """
+
+    enabled: bool = False
+    host: str = "127.0.0.1"
+    port: int = 8081
+    public_origin: str = "https://logos.raricy.com"
+    storage_dir: str = "./data/submissions"
+    session_ttl_seconds: int = 604800
+    max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES
+    oauth_timeout_seconds: float = 15.0
+    oauth_client_id: str = field(default="", repr=False)
+    oauth_client_secret: str = field(default="", repr=False)
+
+    @property
+    def redirect_uri(self) -> str:
+        """登记到 OAuth 应用的精确回调地址。"""
+        return self.public_origin + "/oauth/callback"
+
+    @property
+    def files_dir(self) -> str:
+        """改写后 `.md` 文件的保存目录（抽中或发布后仍保留）。"""
+        return os.path.join(self.storage_dir, "files")
+
+    @property
+    def tmp_dir(self) -> str:
+        """解析 `.doc` 等临时工作目录的根（必须在可写持久卷内，不能用 /tmp）。"""
+        return os.path.join(self.storage_dir, "tmp")
 
 
 @dataclass(frozen=True)
@@ -473,6 +513,9 @@ class Secrets:
     # 图像生成独立密钥（可为空）。加在末位并带默认值：所有既有构造与相等比较
     # 保持逐字节兼容，未配置图像功能的部署不需要改动任何调用点。
     image_api_key: str = ""
+    # 投稿站 OAuth 凭据：只从环境变量读入，默认空串不影响既有构造；repr 由下方自定义方法统一脱敏。
+    oauth_client_id: str = field(default="", repr=False)
+    oauth_client_secret: str = field(default="", repr=False)
 
     def __repr__(self) -> str:
         return (
@@ -535,6 +578,7 @@ class Config:
     stickers: StickerConfig = field(default_factory=StickerConfig)
     image_generation: ImageGenerationConfig = field(default_factory=ImageGenerationConfig)
     log_archive: ArchiveConfig = field(default_factory=ArchiveConfig)
+    submissions: SubmissionConfig = field(default_factory=SubmissionConfig)
 
     @property
     def db_path(self) -> str:
@@ -570,6 +614,8 @@ def load_config(path: str | None = None, env: Mapping[str, str] | None = None) -
             # 图像密钥只在功能启用时才必需（由 parse_config 的 enabled 分支判定），
             # 因此这里读到什么就是什么，缺省为空串，不额外要求宿主提供。
             image_api_key=_optional_secret(source, _image_api_key_env(raw)),
+            oauth_client_id=_optional_secret(source, OAUTH_CLIENT_ID_ENV),
+            oauth_client_secret=_optional_secret(source, OAUTH_CLIENT_SECRET_ENV),
         ),
     )
 
@@ -613,6 +659,10 @@ def parse_config(
     )
     behavior = _behavior(behavior_raw)
     storage = _storage(storage_raw)
+    ops = OpsConfig(
+        host=_ops_host(ops_raw),
+        port=_ops_port(ops_raw),
+    )
     comments = _comments(_section(raw, "comments"))
     knowledge_base = _knowledge_base(_section(raw, "knowledge_base"), behavior)
     memory = _memory(
@@ -625,6 +675,22 @@ def parse_config(
     # 稿库的相对路径以调用方给的基准目录解析（CLI 传配置文件所在目录、
     # Launcher 传档案目录），不随进程的工作目录漂移。
     blog = _blog(_section(raw, "blog"), config_dir)
+    submissions = _submissions(
+        _section(raw, "submissions"),
+        config_dir,
+        blog=blog,
+        ops=ops,
+        secrets=secrets,
+        foreign_dirs={
+            "storage_db": storage.db_path,
+            "knowledge_base": knowledge_base.root_dir,
+            "memory": memory.root_dir,
+            **{
+                f"blog_drafts[{task.name}]": task.drafts_dir or ""
+                for task in blog.tasks
+            },
+        },
+    )
     stickers_cfg = _stickers(_section(raw, "stickers"))
     image_generation = _image_generation(_section(raw, "image_generation"), secrets)
     # 归档目录同样以配置文件所在目录为基准，并在这里就检查它与知识库、记忆、
@@ -641,10 +707,6 @@ def parse_config(
                 for task in blog.tasks
             },
         },
-    )
-    ops = OpsConfig(
-        host=_ops_host(ops_raw),
-        port=_ops_port(ops_raw),
     )
     system_prompt = _required_text(raw, "system_prompt", "system_prompt")
 
@@ -667,6 +729,7 @@ def parse_config(
         stickers=stickers_cfg,
         image_generation=image_generation,
         log_archive=log_archive,
+        submissions=submissions,
     )
 
 
@@ -1795,6 +1858,7 @@ def _blog_task(
         probability=probability,
         prompt=prompt,
         drafts_dir=drafts_dir,
+        prefer_submissions=_bool_flag(raw, "prefer_submissions", path, False),
     )
 
 
@@ -1834,6 +1898,113 @@ def _blog_drafts_dir(value: str, config_dir: str) -> str:
     if os.path.isabs(value):
         return os.path.normpath(value)
     return os.path.normpath(os.path.join(config_dir, value))
+
+
+def _submissions(
+    container: Mapping[str, Any],
+    config_dir: str,
+    *,
+    blog: BlogConfig,
+    ops: OpsConfig,
+    secrets: Secrets,
+    foreign_dirs: Mapping[str, str],
+) -> SubmissionConfig:
+    """构造投稿子系统配置；关闭时不查交叉项与凭据，启用时缺项在加载期失败。"""
+    where = "submissions"
+    enabled = _bool_flag(container, "enabled", where, False)
+    if not enabled:
+        return SubmissionConfig(enabled=False)
+
+    if not blog.enabled:
+        raise ConfigError("配置 submissions.enabled 为 true 需要同时开启 blog.enabled")
+    if not any(task.prefer_submissions for task in blog.tasks):
+        raise ConfigError(
+            "配置 submissions.enabled 为 true 时 blog.tasks 至少一项 prefer_submissions 为 true"
+        )
+
+    raw_host = container.get("host", "127.0.0.1")
+    if not isinstance(raw_host, str) or not raw_host.strip():
+        raise ConfigError("配置 submissions.host 必须是非空字符串")
+    host = raw_host.strip()
+
+    port = container.get("port", 8081)
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ConfigError("配置 submissions.port 必须是 1 到 65535 之间的整数")
+    if port == ops.port:
+        raise ConfigError("配置 submissions.port 不得与 ops.port 相同")
+
+    raw_origin = container.get("public_origin", "https://logos.raricy.com")
+    if not isinstance(raw_origin, str) or not raw_origin.strip():
+        raise ConfigError("配置 submissions.public_origin 必须是非空字符串")
+    origin = raw_origin.strip().rstrip("/")
+    try:
+        parsed_origin = urllib.parse.urlsplit(origin)
+        origin_port = parsed_origin.port
+    except ValueError as exc:
+        raise ConfigError("配置 submissions.public_origin 不是合法 URL") from exc
+    if (
+        parsed_origin.scheme not in ("https", "http")
+        or not parsed_origin.hostname
+        or parsed_origin.username is not None
+        or parsed_origin.password is not None
+        or parsed_origin.query
+        or parsed_origin.fragment
+        or parsed_origin.path not in ("", "/")
+        or origin_port is not None and not 1 <= origin_port <= 65535
+    ):
+        raise ConfigError("配置 submissions.public_origin 必须是仅含 scheme、主机和可选端口的 origin")
+    if parsed_origin.scheme == "http" and parsed_origin.hostname not in (
+        "localhost", "127.0.0.1", "::1"
+    ):
+        raise ConfigError("配置 submissions.public_origin 除本机调试外必须使用 https")
+
+    raw_storage = container.get("storage_dir", "./data/submissions")
+    if not isinstance(raw_storage, str) or not raw_storage.strip():
+        raise ConfigError("配置 submissions.storage_dir 必须是非空路径字符串")
+    storage_dir = _blog_drafts_dir(raw_storage.strip(), config_dir)
+    target_real = os.path.normcase(os.path.realpath(os.path.abspath(storage_dir)))
+    db_path_abs = os.path.abspath(foreign_dirs["storage_db"])
+    # 允许放在 data/ 目录里面（Docker 可写卷就在 data/），但不得等于或包住 bot.db、稿库等。
+    if _path_contains(storage_dir, db_path_abs):
+        raise ConfigError("配置 submissions.storage_dir 不得与 storage.db_path 目录重叠")
+    for name, foreign in foreign_dirs.items():
+        if name == "storage_db" or not foreign:
+            continue
+        other_real = os.path.normcase(os.path.realpath(os.path.abspath(foreign)))
+        if target_real == other_real or _path_contains(storage_dir, foreign) or _path_contains(foreign, storage_dir):
+            raise ConfigError(f"配置 submissions.storage_dir 不得与 {name} 目录重叠")
+
+    session_ttl = _positive_int(container, "session_ttl_seconds", where, 604800)
+    max_upload_bytes = _positive_int(
+        container, "max_upload_bytes", where, DEFAULT_MAX_UPLOAD_BYTES
+    )
+    oauth_timeout = _positive_number(container, "oauth_timeout_seconds", where, 15.0)
+
+    if not secrets.oauth_client_id:
+        raise ConfigError(
+            f"缺少环境变量 {OAUTH_CLIENT_ID_ENV}",
+            field=OAUTH_CLIENT_ID_ENV,
+            kind=KIND_MISSING,
+        )
+    if not secrets.oauth_client_secret:
+        raise ConfigError(
+            f"缺少环境变量 {OAUTH_CLIENT_SECRET_ENV}",
+            field=OAUTH_CLIENT_SECRET_ENV,
+            kind=KIND_MISSING,
+        )
+
+    return SubmissionConfig(
+        enabled=True,
+        host=host,
+        port=port,
+        public_origin=origin,
+        storage_dir=storage_dir,
+        session_ttl_seconds=session_ttl,
+        max_upload_bytes=max_upload_bytes,
+        oauth_timeout_seconds=oauth_timeout,
+        oauth_client_id=secrets.oauth_client_id,
+        oauth_client_secret=secrets.oauth_client_secret,
+    )
 
 
 def _stickers(container: Mapping[str, Any]) -> StickerConfig:
